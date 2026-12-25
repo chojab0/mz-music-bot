@@ -395,7 +395,7 @@ def _download_single_url_sync(url: str, requester: str) -> Track:
     is_cloud = bool(os.getenv("RENDER") or os.getenv("PORT"))
     is_android = is_android_env()
     is_yt_url = "youtube.com" in url.lower() or "youtu.be" in url.lower()
-    use_direct_stream = (is_cloud and not is_yt_url) or is_android
+    use_direct_stream = is_cloud and not is_yt_url
     if is_android:
         client_attempts = [["android_vr"], ["ios"], None, ["mweb"], ["web_safari"], ["tv"]]
     else:
