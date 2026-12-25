@@ -137,9 +137,11 @@ class Track:
     lyrics_synced: Optional[list[tuple[float, str]]] = None
     lyrics_plain: Optional[str] = None
     lyrics_fetched: bool = False
+    lyrics_source: str = ""
 
 
 LRC_LINE_RE = re.compile(r"\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\](.*)")
+LRC_META_RE = re.compile(r"^(作词|作曲|编曲|制作人|混音|母带|录音|和声|吉他|贝斯|鼓|键盘|歌词|词|曲|lyricist|composer|arranger|producer)\s*[:：]", re.I)
 
 
 def parse_lrc(lrc_text: str) -> list[tuple[float, str]]:
@@ -153,7 +155,7 @@ def parse_lrc(lrc_text: str) -> list[tuple[float, str]]:
         frac = m.group(3) or "0"
         ms = int(frac.ljust(3, "0")[:3])
         text = m.group(4).strip()
-        if text:
+        if text and not LRC_META_RE.match(text):
             lines.append((mins * 60 + secs + ms / 1000.0, text))
     lines.sort(key=lambda x: x[0])
     return lines
@@ -193,6 +195,57 @@ def _fetch_lrclib_query(query: str) -> list[dict]:
     with urllib.request.urlopen(req, timeout=8) as resp:
         data = json.loads(resp.read().decode("utf-8", errors="ignore"))
     return data if isinstance(data, list) else []
+
+
+def _fetch_netease_lyrics(queries: list[str], target_duration: Optional[int]) -> tuple[Optional[list[tuple[float, str]]], Optional[str]]:
+    import json
+    import urllib.parse
+    import urllib.request
+
+    for q in queries:
+        try:
+            body = urllib.parse.urlencode({"s": q, "type": "1", "offset": "0", "limit": "5"}).encode("utf-8")
+            req = urllib.request.Request(
+                "https://music.163.com/api/cloudsearch/pc",
+                data=body,
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                    "Referer": "https://music.163.com/",
+                    "Content-Type": "application/x-www-form-urlencoded",
+                },
+            )
+            raw = urllib.request.urlopen(req, timeout=8).read().decode("utf-8", errors="ignore")
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                continue
+            songs = (data.get("result") or {}).get("songs") or []
+        except Exception as exc:
+            print(f"[NetEase 가사 검색 오류] {q}: {exc}")
+            continue
+
+        # Duration match first
+        ranked = list(songs)
+        if target_duration:
+            ranked.sort(key=lambda s: abs((float(s.get("dt") or 0) / 1000.0) - float(target_duration)))
+        for s in ranked[:3]:
+            sid = s.get("id")
+            if not sid:
+                continue
+            try:
+                lreq = urllib.request.Request(
+                    f"https://music.163.com/api/song/lyric?id={sid}&lv=1&kv=1&tv=-1",
+                    headers={"User-Agent": "Mozilla/5.0", "Referer": "https://music.163.com/"},
+                )
+                ldata = json.loads(urllib.request.urlopen(lreq, timeout=8).read().decode("utf-8", errors="ignore"))
+                lrc = ((ldata.get("lrc") or {}).get("lyric") or "").strip()
+                if not lrc:
+                    continue
+                synced = parse_lrc(lrc)
+                if synced:
+                    return synced, "\n".join(text for _ts, text in synced)
+            except Exception as exc:
+                print(f"[NetEase 가사 로드 오류] {sid}: {exc}")
+    return None, None
 
 
 def fetch_lyrics_sync(track: Track) -> tuple[Optional[list[tuple[float, str]]], Optional[str]]:
@@ -239,11 +292,23 @@ def fetch_lyrics_sync(track: Track) -> tuple[Optional[list[tuple[float, str]]], 
         if best and best_score >= 15:
             break
 
-    if not best:
-        return None, None
-    synced_list = parse_lrc(best.get("syncedLyrics") or "") or None
-    plain_text = (best.get("plainLyrics") or "").strip() or None
-    return synced_list, plain_text
+    if best:
+        synced_list = parse_lrc(best.get("syncedLyrics") or "") or None
+        plain_text = (best.get("plainLyrics") or "").strip() or None
+        if synced_list:
+            track.lyrics_source = "lrclib.net"
+            return synced_list, plain_text
+
+    # Fallback: NetEase Cloud Music (great for Korean indie / newer releases!)
+    ne_synced, ne_plain = _fetch_netease_lyrics(queries, track.duration)
+    if ne_synced:
+        track.lyrics_source = "NetEase"
+        return ne_synced, ne_plain
+
+    if best:
+        track.lyrics_source = "lrclib.net"
+        return None, (best.get("plainLyrics") or "").strip() or None
+    return None, None
 
 
 def build_lyrics_embed(track: Track, pos: float) -> discord.Embed:
@@ -268,15 +333,15 @@ def build_lyrics_embed(track: Track, pos: float) -> discord.Embed:
             body = "\n".join(snippet)
             if len(body) > 3900:
                 body = body[:3890] + "\n…"
-        footer = "lrclib.net · 싱크 가사"
+        footer = f"{track.lyrics_source or 'lrclib.net'} · 싱크 가사"
     elif track.lyrics_plain:
         body = track.lyrics_plain
         if len(body) > 3900:
             body = body[:3890] + "\n…"
-        footer = "lrclib.net · 일반 가사"
+        footer = f"{track.lyrics_source or 'lrclib.net'} · 일반 가사"
     else:
         body = "이 곡의 가사를 못 찾았어! 😅"
-        footer = "lrclib.net"
+        footer = "lrclib.net · NetEase"
 
     embed = discord.Embed(
         title=f"🎤 {title}",
