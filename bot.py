@@ -431,7 +431,7 @@ def download_track_sync(url: str, requester: str, fallback_query: Optional[str] 
         clean_q = re.sub(r"[\(\[\{].*?[\)\]\}]", " ", search_q)
         clean_q = re.sub(r"\s+", " ", clean_q).strip() or search_q
         print(f"[SoundCloud 자동 폴백] 유튜브 제한 감지 → '{clean_q}' 검색 중...")
-        candidates = search_tracks_sync(clean_q, max_results=3, source="soundcloud")
+        candidates = search_tracks_sync(clean_q, limit=3, source="soundcloud")
         if not candidates:
             raise exc
         for cand in candidates:
