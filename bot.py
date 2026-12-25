@@ -258,6 +258,20 @@ def _fetch_netease_lyrics(queries: list[str], target_duration: Optional[int]) ->
     return None, None
 
 
+def _has_hangul(text: str) -> bool:
+    return bool(re.search(r"[가-힣]", text or ""))
+
+
+def _is_truncated_lrc(synced: Optional[list[tuple[float, str]]], target_duration: Optional[int]) -> bool:
+    if not synced:
+        return True
+    if target_duration and target_duration >= 150:
+        last_ts = synced[-1][0]
+        if last_ts < target_duration * 0.58:
+            return True
+    return False
+
+
 def fetch_lyrics_sync(track: Track) -> tuple[Optional[list[tuple[float, str]]], Optional[str]]:
     clean_title = _clean_search_query(track.title)
     artist = re.sub(r"\s*-\s*Topic$", "", (track.uploader or "")).strip()
@@ -270,6 +284,13 @@ def fetch_lyrics_sync(track: Track) -> tuple[Optional[list[tuple[float, str]]], 
         parts = [p.strip() for p in clean_title.split(" - ", 1) if p.strip()]
         if len(parts) == 2:
             queries.append(f"{parts[1]} {parts[0]}")
+
+    # Korean songs: prefer NetEase first (lrclib has truncated/broken entries like Jannabi 1:48 cutoff)
+    if _has_hangul(clean_title) or _has_hangul(artist):
+        ne_synced, ne_plain = _fetch_netease_lyrics(queries, track.duration)
+        if ne_synced and not _is_truncated_lrc(ne_synced, track.duration):
+            track.lyrics_source = "NetEase"
+            return ne_synced, ne_plain
 
     best: Optional[dict] = None
     best_score = -1
@@ -286,7 +307,11 @@ def fetch_lyrics_sync(track: Track) -> tuple[Optional[list[tuple[float, str]]], 
                 continue
             score = 0
             if synced:
-                score += 10
+                parsed = parse_lrc(synced)
+                if not _is_truncated_lrc(parsed, track.duration):
+                    score += 12
+                else:
+                    score += 2
             dur = item.get("duration")
             if track.duration and dur:
                 diff = abs(float(dur) - float(track.duration))
@@ -299,25 +324,26 @@ def fetch_lyrics_sync(track: Track) -> tuple[Optional[list[tuple[float, str]]], 
             if score > best_score:
                 best_score = score
                 best = item
-        if best and best_score >= 15:
+        if best and best_score >= 18:
             break
 
     if best:
         synced_list = parse_lrc(best.get("syncedLyrics") or "") or None
         plain_text = (best.get("plainLyrics") or "").strip() or None
-        if synced_list:
+        if synced_list and not _is_truncated_lrc(synced_list, track.duration):
             track.lyrics_source = "lrclib.net"
             return synced_list, plain_text
 
-    # Fallback: NetEase Cloud Music (great for Korean indie / newer releases!)
+    # Fallback: NetEase Cloud Music
     ne_synced, ne_plain = _fetch_netease_lyrics(queries, track.duration)
     if ne_synced:
         track.lyrics_source = "NetEase"
         return ne_synced, ne_plain
 
     if best:
+        synced_list = parse_lrc(best.get("syncedLyrics") or "") or None
         track.lyrics_source = "lrclib.net"
-        return None, (best.get("plainLyrics") or "").strip() or None
+        return synced_list, (best.get("plainLyrics") or "").strip() or None
     return None, None
 
 
