@@ -528,6 +528,65 @@ AUDIO_FILTER_CHAINS = {
 
 
 STATS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stats.json")
+REACTIONS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "reactions.json")
+
+DEFAULT_REACTIONS = {
+    "fail": "❌",
+    "success": "",
+    "quiz_correct": "🎉",
+    "restart": "🔄",
+    "blocked": "🚨",
+}
+
+REACTION_LABELS = {
+    "fail": "노래 실패 / 에러",
+    "success": "노래 재생 시작",
+    "quiz_correct": "퀴즈 정답",
+    "restart": "재시작 실행",
+    "blocked": "재시작 권한 차단",
+}
+
+
+def _load_reactions() -> dict:
+    import json
+    if not os.path.exists(REACTIONS_FILE):
+        return {}
+    try:
+        with open(REACTIONS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_reactions(data: dict) -> None:
+    import json
+    try:
+        tmp = REACTIONS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, REACTIONS_FILE)
+    except Exception as exc:
+        print(f"[이모지 저장 오류] {exc}")
+
+
+def get_reaction_emoji(guild_id: int, event_key: str) -> str:
+    cfg = _load_reactions().get(str(guild_id), {})
+    if event_key in cfg:
+        return str(cfg[event_key] or "").strip()
+    return DEFAULT_REACTIONS.get(event_key, "")
+
+
+async def safe_add_reaction(message: Optional[discord.Message], guild_id: int, event_key: str) -> None:
+    if not message:
+        return
+    emoji = get_reaction_emoji(guild_id, event_key)
+    if not emoji:
+        return
+    try:
+        await message.add_reaction(emoji)
+    except Exception as exc:
+        print(f"[반응 추가 실패] event={event_key} emoji={emoji}: {exc}")
 
 
 def _load_stats() -> dict:
@@ -1559,7 +1618,8 @@ class GuildPlayer:
                 print(f"[다운로드 오류] {track.title}: {exc}")
                 channel = self.bot.get_channel(self.text_channel_id) if self.text_channel_id else None
                 if channel:
-                    await channel.send(f"`{track.title}` 불러오기 실패: `{exc}`")
+                    err_msg = await channel.send(f"`{track.title}` 불러오기 실패: `{exc}`")
+                    await safe_add_reaction(err_msg, self.guild_id, "fail")
                 self.current = None
                 asyncio.create_task(self.play_next())
                 return
@@ -1589,7 +1649,8 @@ class GuildPlayer:
                 print(f"[FFmpeg 오류] {exc}")
                 channel = self.bot.get_channel(self.text_channel_id) if self.text_channel_id else None
                 if channel:
-                    await channel.send(f"재생 실패: `{exc}`")
+                    err_msg = await channel.send(f"재생 실패: `{exc}`")
+                    await safe_add_reaction(err_msg, self.guild_id, "fail")
                 return
 
             print(f"[재생 시작] {track.title}")
@@ -1614,6 +1675,7 @@ class GuildPlayer:
                             pass
                     self.start_progress_loop()
                     asyncio.create_task(self._fetch_lyrics_bg(track, my_gen))
+                    await safe_add_reaction(new_msg, self.guild_id, "success")
                 except Exception as exc:
                     print(f"[카드 전송 실패] {exc}")
 
@@ -2362,10 +2424,7 @@ async def on_message(message: discord.Message):
         uid = message.author.id
         scores[uid] = scores.get(uid, 0) + 1
         quiz["answer_event"].set()
-        try:
-            await message.add_reaction("🎉")
-        except Exception:
-            pass
+        await safe_add_reaction(message, message.guild.id, "quiz_correct")
 
 
 def _build_quiz_pool(guild_id: int) -> list[tuple[str, str, list[str]]]:
@@ -2511,6 +2570,11 @@ async def restart_cmd(interaction: discord.Interaction):
             owner_ids.add(app_info.owner.id)
         if not owner_ids or interaction.user.id not in owner_ids:
             await interaction.response.send_message(f"🚨 {interaction.user.mention} 님이 `/재시작`을 시도했지만 봇 주인 전용이라 막혔어! 😅")
+            try:
+                msg = await interaction.original_response()
+                await safe_add_reaction(msg, interaction.guild_id, "blocked")
+            except Exception:
+                pass
             return
     except Exception as exc:
         print(f"[재시작 권한 확인 오류] {exc}")
@@ -2518,6 +2582,11 @@ async def restart_cmd(interaction: discord.Interaction):
         return
 
     await interaction.response.send_message("🔄 **업데이트 및 재시작 중...** 5~10초 뒤에 다시 온라인 돼! (재생 중 카드는 먼저 정리할게)")
+    try:
+        msg = await interaction.original_response()
+        await safe_add_reaction(msg, interaction.guild_id, "restart")
+    except Exception:
+        pass
     for player in list(bot.players.values()):
         try:
             await player.stop_and_clear()
@@ -2532,6 +2601,57 @@ async def restart_cmd(interaction: discord.Interaction):
     script_path = os.path.abspath(__file__)
     print(f"[원격 재시작] 요청자={interaction.user} → execv 재기동")
     os.execv(sys.executable, [sys.executable, script_path] + sys.argv[1:])
+
+
+@bot.tree.command(name="이모지", description="상황별 자동 반응 이모지를 커스텀해요 (서버 커스텀 이모지 가능!)")
+@app_commands.describe(이벤트="바꿀 상황 (비우면 현재 설정 보기)", 이모지="넣을 이모지 또는 서버 커스텀 이모지 (끄기 입력 시 해제)")
+@app_commands.choices(
+    이벤트=[
+        app_commands.Choice(name="현재 설정 보기", value="list"),
+        app_commands.Choice(name="노래 실패 / 에러", value="fail"),
+        app_commands.Choice(name="노래 재생 시작", value="success"),
+        app_commands.Choice(name="퀴즈 정답", value="quiz_correct"),
+        app_commands.Choice(name="재시작 실행", value="restart"),
+        app_commands.Choice(name="재시작 권한 차단", value="blocked"),
+    ]
+)
+async def emoji_cmd(
+    interaction: discord.Interaction,
+    이벤트: app_commands.Choice[str],
+    이모지: Optional[str] = None,
+):
+    if 이벤트.value == "list":
+        lines = []
+        for k, label in REACTION_LABELS.items():
+            cur = get_reaction_emoji(interaction.guild_id, k)
+            lines.append(f"• **{label}**: {cur if cur else '`꺼짐`'}")
+        embed = discord.Embed(
+            title="😄 자동 반응 이모지 설정",
+            description="\n".join(lines) + "\n\n변경: `/이모지 이벤트 이모지` (`끄기`로 해제)",
+            color=discord.Color.from_rgb(88, 101, 242),
+        )
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+        return
+
+    if not interaction.user.guild_permissions.manage_guild:
+        await interaction.response.send_message("서버 관리 권한이 있는 사람만 바꿀 수 있어!", ephemeral=True)
+        return
+
+    val = (이모지 or "").strip()
+    if val.lower() in ("끄기", "off", "none", "해제", ""):
+        val = ""
+
+    data = _load_reactions()
+    gk = str(interaction.guild_id)
+    cfg = data.setdefault(gk, {})
+    cfg[이벤트.value] = val
+    _save_reactions(data)
+
+    label = REACTION_LABELS[이벤트.value]
+    if val:
+        await interaction.response.send_message(f"✅ **{label}** 반응 이모지를 {val} 로 바꿨어!", ephemeral=True)
+    else:
+        await interaction.response.send_message(f"🔕 **{label}** 자동 반응을 껐어!", ephemeral=True)
 
 
 @bot.tree.command(name="정지", description="재생을 멈추고 대기열을 비워요")
