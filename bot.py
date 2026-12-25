@@ -528,7 +528,7 @@ class PlayerControlsView(discord.ui.View):
         self.sing_btn.style = (
             discord.ButtonStyle.success if self.player.sing_mode else discord.ButtonStyle.secondary
         )
-        self.sing_btn.label = "씽 모드 ON" if self.player.sing_mode else "씽 모드"
+        self.sing_btn.label = "Sing ON" if self.player.sing_mode else "Sing"
 
         self.autoplay_btn.style = (
             discord.ButtonStyle.primary if self.player.autoplay else discord.ButtonStyle.secondary
@@ -619,7 +619,7 @@ class PlayerControlsView(discord.ui.View):
         self._sync_labels()
         await interaction.response.edit_message(embed=self.player.make_now_playing_embed(), view=self)
 
-    @discord.ui.button(label="씽 모드", emoji="🎤", style=discord.ButtonStyle.secondary, row=1)
+    @discord.ui.button(label="Sing", emoji="🎤", style=discord.ButtonStyle.secondary, row=1)
     async def sing_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not await self._check_same_voice(interaction):
             return
@@ -647,7 +647,7 @@ class PlayerControlsView(discord.ui.View):
             if self.player.now_playing_message:
                 try:
                     await self.player.now_playing_message.edit(
-                        content=f"씽 모드 실패: `{clean_error(exc)}`",
+                        content=f"Sing 실패: `{clean_error(exc)}`",
                         embed=self.player.make_now_playing_embed(),
                         view=self,
                     )
@@ -659,7 +659,7 @@ class PlayerControlsView(discord.ui.View):
         try:
             if self.player.now_playing_message:
                 await self.player.now_playing_message.edit(
-                    content=f"🎤 씽 모드 ON · **{mode_label}** 적용!",
+                    content=f"🎤 Sing ON · **{mode_label}** 적용!",
                     embed=self.player.make_now_playing_embed(),
                     view=self,
                 )
@@ -671,7 +671,7 @@ class PlayerControlsView(discord.ui.View):
             if channel:
                 try:
                     self.player.now_playing_message = await channel.send(
-                        content=f"🎤 씽 모드 ON · **{mode_label}** 적용!",
+                        content=f"🎤 Sing ON · **{mode_label}** 적용!",
                         embed=self.player.make_now_playing_embed(),
                         view=self,
                     )
@@ -769,7 +769,7 @@ class GuildPlayer:
                 "AI MR" if (track.mr_mode == "ai")
                 else ("YouTube MR" if track.mr_mode == "yt_mr" else "ON")
             )
-            badges.append(f"🎤 씽 모드 ({mode_tag})")
+            badges.append(f"🎤 Sing ({mode_tag})")
         if self.queue:
             badges.append(f"대기 {len(self.queue)}곡")
 
@@ -1501,7 +1501,7 @@ async def volume_cmd(interaction: discord.Interaction, 크기: app_commands.Rang
     await interaction.response.send_message(f"🔊 볼륨 **`{player.volume_pct}%`**로 맞췄어!", ephemeral=True)
 
 
-@bot.tree.command(name="씽모드", description="AI 보컬 분리 / 유튜브 MR 노래방 모드를 켜거나 꺼요")
+@bot.tree.command(name="sing", description="Sing 모드를 켜거나 꺼요 (AI 보컬 분리 / MR / 3밴드 EQ)")
 async def sing_mode_cmd(interaction: discord.Interaction):
     player = bot.get_player(interaction.guild_id)
     if not player.current:
@@ -1511,12 +1511,12 @@ async def sing_mode_cmd(interaction: discord.Interaction):
     if player.sing_mode:
         player.sing_mode = False
         await player.restart_current_at(player.get_position())
-        await interaction.followup.send("🎤 씽 모드 **OFF (원곡 복구!)**", ephemeral=True)
+        await interaction.followup.send("🎤 Sing **OFF (원곡 복구!)**", ephemeral=True)
         return
     try:
         mode_label, _ = await player.enable_sing_mode_for_current(interaction)
     except Exception as exc:
-        await interaction.followup.send(f"씽 모드 실패: `{clean_error(exc)}`", ephemeral=True)
+        await interaction.followup.send(f"Sing 실패: `{clean_error(exc)}`", ephemeral=True)
         return
     if player.now_playing_message:
         try:
@@ -1525,7 +1525,7 @@ async def sing_mode_cmd(interaction: discord.Interaction):
             )
         except Exception:
             pass
-    await interaction.edit_original_response(content=f"🎤 씽 모드 ON · **{mode_label}** 적용!")
+    await interaction.edit_original_response(content=f"🎤 Sing ON · **{mode_label}** 적용!")
     await delete_ephemeral_safely(interaction, delay=2.5)
 
 
