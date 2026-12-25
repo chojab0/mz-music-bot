@@ -380,6 +380,7 @@ def _download_single_url_sync(url: str, requester: str) -> Track:
         ["web_safari"],
         ["ios"],
         ["android"],
+        ["android_vr"],
         ["tv"],
     ]
     last_exc: Optional[Exception] = None
@@ -470,6 +471,32 @@ def download_track_sync(url: str, requester: str, fallback_query: Optional[str] 
         clean_q = re.sub(r"\b\d{6}\b", " ", clean_q)
         clean_q = re.sub(r"(가사|lyrics?|official|audio|m/v|mv|live|라이브|직캠|1시간)", " ", clean_q, flags=re.I)
         clean_q = re.sub(r"\s+", " ", clean_q).strip() or search_q
+
+        # 0) 로컬(집 IP)에선 같은 노래의 '다른 유튜브 영상'부터 시도 (DRM/제한 곡 회피)
+        if not (os.getenv("RENDER") or os.getenv("PORT")):
+            def _vid(u: str) -> str:
+                m = re.search(r"(?:v=|youtu\.be/|shorts/)([\w-]{11})", u or "")
+                return m.group(1) if m else (u or "").strip()
+
+            orig_id = _vid(url)
+            try:
+                alt_cands = search_tracks_sync(clean_q, limit=6, source="youtube")
+            except Exception:
+                alt_cands = []
+            tried_alt = 0
+            for cand in alt_cands:
+                if tried_alt >= 4:
+                    break
+                if _vid(cand.webpage_url) == orig_id:
+                    continue
+                tried_alt += 1
+                try:
+                    alt_track = _download_single_url_sync(cand.webpage_url, requester)
+                    print(f"[유튜브 대체 영상] 성공: {alt_track.title}")
+                    return alt_track
+                except Exception as alt_exc:
+                    print(f"[유튜브 대체 영상] 실패 ({cand.title}): {clean_error(alt_exc)[:60]}")
+
         print(f"[SoundCloud 자동 폴백] 유튜브 제한 감지 → '{clean_q}' 검색 중...")
         candidates = search_tracks_sync(clean_q, limit=3, source="soundcloud")
         if not candidates:
