@@ -433,7 +433,10 @@ def download_track_sync(url: str, requester: str, fallback_query: Optional[str] 
         if not search_q:
             raise
 
-        clean_q = re.sub(r"[\(\[\{].*?[\)\]\}]", " ", search_q)
+        clean_q = re.split(r"[|｜]", search_q)[0]
+        clean_q = re.sub(r"[\(\[\{（［].*?[\)\]\}）］]", " ", clean_q)
+        clean_q = re.sub(r"\b\d{6}\b", " ", clean_q)
+        clean_q = re.sub(r"(가사|lyrics?|official|audio|m/v|mv|live|라이브|직캠|1시간)", " ", clean_q, flags=re.I)
         clean_q = re.sub(r"\s+", " ", clean_q).strip() or search_q
         print(f"[SoundCloud 자동 폴백] 유튜브 제한 감지 → '{clean_q}' 검색 중...")
         candidates = search_tracks_sync(clean_q, limit=3, source="soundcloud")
@@ -826,9 +829,10 @@ class GuildPlayer:
             return False
         artist_hint = seed.uploader.replace("- Topic", "").strip()
         clean_title = re.sub(r"[\[\(（［][^\]\)）］]*(가사|lyrics?|m/v|mv|official|audio|live|라이브|1시간)[^\]\)）］]*[\]\)）］]", "", seed.title, flags=re.I)
-        query = f"{artist_hint} {clean_title} 노래 추천" if artist_hint else f"{clean_title} 비슷한 노래"
+        default_source = "soundcloud" if (os.getenv("RENDER") or os.getenv("PORT")) else "youtube"
+        query = f"{artist_hint} {clean_title}".strip() if default_source == "soundcloud" else (f"{artist_hint} {clean_title} 노래 추천" if artist_hint else f"{clean_title} 비슷한 노래")
         try:
-            candidates = await asyncio.to_thread(search_tracks_sync, query.strip(), 8, "youtube")
+            candidates = await asyncio.to_thread(search_tracks_sync, query.strip(), 8, default_source)
         except Exception as exc:
             print(f"[자동재생 검색 실패] {clean_error(exc)}")
             return False
@@ -1422,8 +1426,10 @@ async def play(interaction: discord.Interaction, 검색어: str):
         await interaction.followup.send("먼저 음성 채널에 들어가 있어 줘!", ephemeral=True)
         return
 
+    default_source = "soundcloud" if (os.getenv("RENDER") or os.getenv("PORT")) else "youtube"
+    source_name = "SoundCloud" if default_source == "soundcloud" else "YouTube"
     try:
-        candidates = await asyncio.to_thread(search_tracks_sync, query, 10, "youtube")
+        candidates = await asyncio.to_thread(search_tracks_sync, query, 10, default_source)
     except Exception as exc:
         print(f"[검색 오류] {exc}")
         await interaction.followup.send(f"검색 실패: `{exc}`", ephemeral=True)
@@ -1433,8 +1439,8 @@ async def play(interaction: discord.Interaction, 검색어: str):
         await interaction.followup.send("검색 결과가 없어!", ephemeral=True)
         return
 
-    embed = build_search_embed(query, "YouTube", candidates)
-    view = TrackSearchView(interaction.user.id, query, "youtube", candidates)
+    embed = build_search_embed(query, source_name, candidates)
+    view = TrackSearchView(interaction.user.id, query, default_source, candidates)
     await interaction.followup.send(embed=embed, view=view, ephemeral=True)
 
 
