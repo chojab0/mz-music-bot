@@ -140,6 +140,22 @@ def demucs_available() -> bool:
     return importlib.util.find_spec("demucs") is not None
 
 
+def is_android_env() -> bool:
+    """A7처럼 proot 안 Android(ARM)에서 도는지 — Sing 모드를 다른 곡(MR) 대신 원곡 EQ로 보낸다."""
+    if os.name == "nt":
+        return False
+    try:
+        with open("/proc/version", "r", encoding="utf-8", errors="ignore") as f:
+            if "android" in f.read().lower():
+                return True
+    except Exception:
+        pass
+    try:
+        return os.uname().machine.lower().startswith(("armv7", "armv8l", "aarch64"))
+    except Exception:
+        return False
+
+
 def get_mr_cache_path(url: str, kind: str = "ai") -> str:
     digest = hashlib.sha1(url.encode("utf-8", errors="ignore")).hexdigest()[:16]
     ext = "wav" if kind == "ai" else "m4a"
@@ -974,13 +990,13 @@ class GuildPlayer:
                     await notify_cb("AI 분리에 실패해서 유튜브 MR/반주를 찾는 중이야...")
         else:
             if notify_cb:
-                if os.getenv("RENDER") or os.getenv("PORT"):
-                    await notify_cb("반주(MR) 찾는 중...")
+                if os.getenv("RENDER") or os.getenv("PORT") or is_android_env():
+                    await notify_cb("원곡에서 목소리만 빼는 중(EQ)...")
                 else:
                     await notify_cb("`demucs` 미설치라 유튜브 MR/반주를 찾는 중이야... (`install_ai_mr.bat` 실행 시 AI 분리 ON!)")
 
-        # 2.5) On cloud (Render), go straight to instant realtime 3-band EQ vocal cut!
-        if os.getenv("RENDER") or os.getenv("PORT"):
+        # 2.5) 클라우드(Render)·A7(Android proot)에선 다른 곡(MR) 찾지 않고 원곡 그대로 3밴드 EQ 보컬 컷!
+        if os.getenv("RENDER") or os.getenv("PORT") or is_android_env():
             track.mr_path = None
             track.mr_mode = "eq"
             return "실시간 보컬 컷 (EQ)"
@@ -1036,8 +1052,8 @@ class GuildPlayer:
                     print(f"[카드 재전송 실패] {exc}")
             return label, seek_pos
 
-        # AI MR matches the exact timestamp; YouTube MR starts cleanly from 0:00
-        seek_pos = self.get_position() if track.mr_mode == "ai" else 0
+        # AI MR·EQ는 같은 타임스탬프에서 이어 재생 (YouTube MR만 0:00부터)
+        seek_pos = self.get_position() if track.mr_mode in ("ai", "eq") else 0
         await self.restart_current_at(seek_pos)
         return label, seek_pos
 
