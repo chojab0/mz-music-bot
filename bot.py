@@ -391,19 +391,23 @@ def fetch_playlist_tracks_sync(url: str, requester: str, limit: int = MAX_PLAYLI
 
 
 def _download_single_url_sync(url: str, requester: str) -> Track:
-    client_attempts = [
-        None,
-        ["mweb"],
-        ["web_safari"],
-        ["ios"],
-        ["android"],
-        ["android_vr"],
-        ["tv"],
-    ]
     last_exc: Optional[Exception] = None
     is_cloud = bool(os.getenv("RENDER") or os.getenv("PORT"))
+    is_android = is_android_env()
     is_yt_url = "youtube.com" in url.lower() or "youtu.be" in url.lower()
-    use_direct_stream = is_cloud and not is_yt_url
+    use_direct_stream = (is_cloud and not is_yt_url) or is_android
+    if is_android:
+        client_attempts = [["android_vr"], ["ios"], None, ["mweb"], ["web_safari"], ["tv"]]
+    else:
+        client_attempts = [
+            None,
+            ["mweb"],
+            ["web_safari"],
+            ["ios"],
+            ["android"],
+            ["android_vr"],
+            ["tv"],
+        ]
     for clients in client_attempts:
         opts = dict(YTDLP_BASE_OPTIONS)
         opts["outtmpl"] = os.path.join(CACHE_DIR, f"{uuid.uuid4().hex}.%(ext)s")
