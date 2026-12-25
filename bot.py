@@ -2510,14 +2510,14 @@ async def restart_cmd(interaction: discord.Interaction):
         elif app_info.owner:
             owner_ids.add(app_info.owner.id)
         if not owner_ids or interaction.user.id not in owner_ids:
-            await interaction.response.send_message("봇 주인만 쓸 수 있는 명령어야! 😅", ephemeral=True)
+            await interaction.response.send_message(f"🚨 {interaction.user.mention} 님이 `/재시작`을 시도했지만 봇 주인 전용이라 막혔어! 😅")
             return
     except Exception as exc:
         print(f"[재시작 권한 확인 오류] {exc}")
         await interaction.response.send_message("권한 확인에 실패했어!", ephemeral=True)
         return
 
-    await interaction.response.send_message("🔄 재생 카드 정리하고 최신 버전 받아서 재시작할게! 5~10초 뒤에 다시 온라인 돼.", ephemeral=True)
+    await interaction.response.send_message("🔄 **업데이트 및 재시작 중...** 5~10초 뒤에 다시 온라인 돼! (재생 중 카드는 먼저 정리할게)")
     for player in list(bot.players.values()):
         try:
             await player.stop_and_clear()
