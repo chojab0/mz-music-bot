@@ -411,8 +411,48 @@ def get_current_lyric_ko(track: Optional[Track], pos: float) -> Optional[str]:
     return None
 
 
-def translate_lyrics_gemini_sync(track: Track, lines: list[str]) -> Optional[list[str]]:
+_GEMINI_WORKING_MODEL: Optional[str] = None
+
+
+def _pick_gemini_models(api_key: str) -> list[str]:
     import json
+    import urllib.request
+
+    candidates: list[str] = []
+    if _GEMINI_WORKING_MODEL:
+        candidates.append(_GEMINI_WORKING_MODEL)
+    for m in ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-flash-latest", "gemini-1.5-flash-latest"):
+        if m not in candidates:
+            candidates.append(m)
+    try:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}"
+        raw = urllib.request.urlopen(url, timeout=8).read().decode("utf-8", errors="ignore")
+        data = json.loads(raw)
+        flash_found = []
+        other_found = []
+        for item in data.get("models") or []:
+            methods = item.get("supportedGenerationMethods") or []
+            if "generateContent" not in methods:
+                continue
+            name = (item.get("name") or "").replace("models/", "")
+            if not name:
+                continue
+            if "flash" in name.lower():
+                flash_found.append(name)
+            elif "gemini" in name.lower():
+                other_found.append(name)
+        for name in flash_found + other_found:
+            if name not in candidates:
+                candidates.append(name)
+    except Exception as exc:
+        print(f"[Gemini 모델 목록 조회 생략] {exc}")
+    return candidates
+
+
+def translate_lyrics_gemini_sync(track: Track, lines: list[str]) -> Optional[list[str]]:
+    global _GEMINI_WORKING_MODEL
+    import json
+    import urllib.error
     import urllib.request
 
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
@@ -431,26 +471,40 @@ def translate_lyrics_gemini_sync(track: Track, lines: list[str]) -> Optional[lis
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"temperature": 0.4, "responseMimeType": "application/json"},
     }).encode("utf-8")
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
-    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
-    try:
-        raw = urllib.request.urlopen(req, timeout=20).read().decode("utf-8", errors="ignore")
-        data = json.loads(raw)
-        text = (
-            data.get("candidates", [{}])[0]
-            .get("content", {})
-            .get("parts", [{}])[0]
-            .get("text", "")
-            .strip()
-        )
-        if text.startswith("```"):
-            text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.S).strip()
-        arr = json.loads(text)
-        if isinstance(arr, list) and len(arr) == len(lines):
-            return [str(x).strip() for x in arr]
-        print(f"[Gemini 번역 길이 불일치] expected={len(lines)} got={len(arr) if isinstance(arr, list) else type(arr)}")
-    except Exception as exc:
-        print(f"[Gemini 번역 오류] {exc}")
+
+    last_err = None
+    for model in _pick_gemini_models(api_key):
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+        try:
+            raw = urllib.request.urlopen(req, timeout=20).read().decode("utf-8", errors="ignore")
+            data = json.loads(raw)
+            text = (
+                data.get("candidates", [{}])[0]
+                .get("content", {})
+                .get("parts", [{}])[0]
+                .get("text", "")
+                .strip()
+            )
+            if text.startswith("```"):
+                text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.S).strip()
+            arr = json.loads(text)
+            if isinstance(arr, list) and len(arr) == len(lines):
+                _GEMINI_WORKING_MODEL = model
+                print(f"[Gemini 번역 성공] model={model} lines={len(lines)}")
+                return [str(x).strip() for x in arr]
+            print(f"[Gemini 번역 길이 불일치] model={model} expected={len(lines)} got={len(arr) if isinstance(arr, list) else type(arr)}")
+            return None
+        except urllib.error.HTTPError as exc:
+            last_err = f"{model}: HTTP {exc.code}"
+            if exc.code == 404:
+                continue
+            print(f"[Gemini 번역 오류] {last_err}")
+            return None
+        except Exception as exc:
+            last_err = f"{model}: {exc}"
+            continue
+    print(f"[Gemini 번역 오류] {last_err}")
     return None
 
 
