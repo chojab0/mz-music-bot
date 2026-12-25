@@ -393,21 +393,17 @@ def fetch_playlist_tracks_sync(url: str, requester: str, limit: int = MAX_PLAYLI
 def _download_single_url_sync(url: str, requester: str) -> Track:
     last_exc: Optional[Exception] = None
     is_cloud = bool(os.getenv("RENDER") or os.getenv("PORT"))
-    is_android = is_android_env()
     is_yt_url = "youtube.com" in url.lower() or "youtu.be" in url.lower()
     use_direct_stream = is_cloud and not is_yt_url
-    if is_android:
-        client_attempts = [["android_vr"], ["ios"], None, ["mweb"], ["web_safari"], ["tv"]]
-    else:
-        client_attempts = [
-            None,
-            ["mweb"],
-            ["web_safari"],
-            ["ios"],
-            ["android"],
-            ["android_vr"],
-            ["tv"],
-        ]
+    client_attempts = [
+        None,
+        ["mweb"],
+        ["web_safari"],
+        ["ios"],
+        ["android"],
+        ["android_vr"],
+        ["tv"],
+    ]
     for clients in client_attempts:
         opts = dict(YTDLP_BASE_OPTIONS)
         opts["outtmpl"] = os.path.join(CACHE_DIR, f"{uuid.uuid4().hex}.%(ext)s")
@@ -1357,7 +1353,26 @@ async def ensure_voice_user(interaction: discord.Interaction) -> Optional[discor
         if vc.channel.id != target_channel.id:
             await vc.move_to(target_channel)
         return vc
-    return await target_channel.connect()
+    if vc:
+        try:
+            await vc.disconnect(force=True)
+        except Exception:
+            pass
+    for attempt in range(2):
+        try:
+            return await target_channel.connect(timeout=15.0, reconnect=True)
+        except Exception as exc:
+            print(f"[음성 연결 실패 {attempt + 1}/2] {type(exc).__name__}: {exc}")
+            stale = interaction.guild.voice_client
+            if stale:
+                try:
+                    await stale.disconnect(force=True)
+                except Exception:
+                    pass
+            if attempt == 0:
+                await asyncio.sleep(0.8)
+    await interaction.followup.send("음성 채널 연결이 잠깐 끊겼어. 다시 한 번 눌러 줘!", ephemeral=True)
+    return None
 
 
 async def enqueue_and_play(interaction: discord.Interaction, url: str, fallback_query: Optional[str] = None):
