@@ -86,7 +86,9 @@ def truncate(text: str, max_len: int) -> str:
 
 
 def safe_remove(path: Optional[str]):
-    if path and os.path.exists(path):
+    if not path or path.startswith(("http://", "https://")):
+        return
+    if os.path.exists(path):
         try:
             os.remove(path)
         except Exception:
@@ -357,6 +359,9 @@ def _download_single_url_sync(url: str, requester: str) -> Track:
         ["tv"],
     ]
     last_exc: Optional[Exception] = None
+    is_cloud = bool(os.getenv("RENDER") or os.getenv("PORT"))
+    is_yt_url = "youtube.com" in url.lower() or "youtu.be" in url.lower()
+    use_direct_stream = is_cloud and not is_yt_url
     for clients in client_attempts:
         opts = dict(YTDLP_BASE_OPTIONS)
         opts["outtmpl"] = os.path.join(CACHE_DIR, f"{uuid.uuid4().hex}.%(ext)s")
@@ -364,21 +369,24 @@ def _download_single_url_sync(url: str, requester: str) -> Track:
             opts["extractor_args"] = {"youtube": {"player_client": clients}}
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(url.strip(), download=True)
+                info = ydl.extract_info(url.strip(), download=not use_direct_stream)
                 if "entries" in info:
                     entries = [e for e in info["entries"] if e]
                     if not entries:
                         raise RuntimeError("검색 결과가 없어요.")
                     info = entries[0]
 
-                local_path = None
-                if info.get("requested_downloads"):
-                    local_path = info["requested_downloads"][0].get("filepath")
-                if not local_path:
-                    local_path = ydl.prepare_filename(info)
+                if use_direct_stream and info.get("url"):
+                    local_path = info["url"]
+                else:
+                    local_path = None
+                    if info.get("requested_downloads"):
+                        local_path = info["requested_downloads"][0].get("filepath")
+                    if not local_path:
+                        local_path = ydl.prepare_filename(info)
 
-                if not local_path or not os.path.exists(local_path):
-                    raise RuntimeError("오디오 파일 다운로드 실패")
+                    if not local_path or not os.path.exists(local_path):
+                        raise RuntimeError("오디오 파일 다운로드 실패")
 
                 webpage_url = info.get("webpage_url") or url
                 return Track(
@@ -453,7 +461,9 @@ def download_track_sync(url: str, requester: str, fallback_query: Optional[str] 
 
 
 def ensure_track_downloaded_sync(track: Track) -> Track:
-    if track.local_path and os.path.exists(track.local_path):
+    if track.local_path and (
+        track.local_path.startswith(("http://", "https://")) or os.path.exists(track.local_path)
+    ):
         return track
     dl = download_track_sync(track.webpage_url, track.requester, fallback_query=track.title)
     track.local_path = dl.local_path
@@ -792,7 +802,11 @@ class GuildPlayer:
 
     def _make_source_sync(self, path: str, seek_seconds: int) -> discord.PCMVolumeTransformer:
         opts = build_ffmpeg_options(seek_seconds=seek_seconds, audio_filter=self.audio_filter)
-        print(f"[재생 파이프] filter={self.audio_filter} seek={seek_seconds}s opts={opts['options']}")
+        if path.startswith(("http://", "https://")):
+            existing_before = opts.get("before_options", "").strip()
+            reconnect = "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
+            opts["before_options"] = f"{reconnect} {existing_before}".strip()
+        print(f"[재생 파이프] filter={self.audio_filter} seek={seek_seconds}s stream={path.startswith(('http://', 'https://'))} opts={opts['options']}")
         audio = discord.FFmpegPCMAudio(path, **opts)
         return discord.PCMVolumeTransformer(audio, volume=self.volume_pct / 100.0)
 
@@ -880,7 +894,10 @@ class GuildPlayer:
                     await notify_cb("AI 분리에 실패해서 유튜브 MR/반주를 찾는 중이야...")
         else:
             if notify_cb:
-                await notify_cb("`demucs` 미설치라 유튜브 MR/반주를 찾는 중이야... (`install_ai_mr.bat` 실행 시 AI 분리 ON!)")
+                if os.getenv("RENDER") or os.getenv("PORT"):
+                    await notify_cb("반주(MR) 찾는 중...")
+                else:
+                    await notify_cb("`demucs` 미설치라 유튜브 MR/반주를 찾는 중이야... (`install_ai_mr.bat` 실행 시 AI 분리 ON!)")
 
         # 3) Fallback: YouTube MR / instrumental search
         mr_file = await asyncio.to_thread(fetch_youtube_mr_sync, track)
