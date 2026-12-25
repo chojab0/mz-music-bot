@@ -1145,7 +1145,7 @@ class MusicBot(commands.Bot):
             return count
         return len([m for m in channel.members if not m.bot and m.id != self.user.id])
 
-    async def _auto_leave_after_delay(self, guild: discord.Guild, delay: float = 10.0):
+    async def _auto_leave_after_delay(self, guild: discord.Guild, delay: float = 3.0):
         try:
             print(f"[자동 퇴장 타이머] {guild.name} 채널이 비어서 {int(delay)}초 후 나갑니다.")
             await asyncio.sleep(delay)
@@ -1195,7 +1195,7 @@ class MusicBot(commands.Bot):
                 task.cancel()
         elif guild.id not in self.leave_tasks:
             self.leave_tasks[guild.id] = asyncio.create_task(
-                self._auto_leave_after_delay(guild, 10.0)
+                self._auto_leave_after_delay(guild, 3.0)
             )
 
 
