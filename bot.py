@@ -500,7 +500,7 @@ def translate_lyrics_gemini_sync(track: Track, lines: list[str]) -> Optional[lis
             return None
         except urllib.error.HTTPError as exc:
             last_err = f"{model}: HTTP {exc.code}"
-            if exc.code in (400, 404):
+            if exc.code in (400, 404, 429, 500, 503):
                 continue
             print(f"[Gemini 번역 오류] {last_err}")
             return None
