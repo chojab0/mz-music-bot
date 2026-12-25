@@ -20,6 +20,7 @@ from discord.ext import commands
 from dotenv import load_dotenv
 import yt_dlp
 
+load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 load_dotenv()
 
 TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
