@@ -166,19 +166,29 @@ def get_current_lyric_line(track: Optional[Track], pos: float) -> Optional[str]:
         return None
     cur: Optional[str] = None
     for ts, text in track.lyrics_synced:
-        if ts <= pos + 0.5:
+        if ts <= pos + 0.8:
             cur = text
         else:
             break
     return cur
 
 
+def get_next_lyric_line(track: Optional[Track], pos: float) -> Optional[str]:
+    if not track or not track.lyrics_synced:
+        return None
+    for ts, text in track.lyrics_synced:
+        if ts > pos + 0.8:
+            return text
+    return None
+
+
 def get_next_lyric_wait(track: Optional[Track], pos: float, fallback: float = 5.0) -> float:
     if not track or not track.lyrics_synced:
         return fallback
+    target_pos = pos + 0.8
     for ts, _text in track.lyrics_synced:
-        if ts > pos + 0.15:
-            return max(1.1, min(fallback, ts - pos))
+        if ts > target_pos + 0.05:
+            return max(0.85, min(fallback, ts - target_pos))
     return fallback
 
 
@@ -1077,6 +1087,7 @@ class GuildPlayer:
 
         bar = make_progress_bar(pos, track.duration)
         cur_lyric = get_current_lyric_line(track, pos)
+        next_lyric = get_next_lyric_line(track, pos)
         desc = (
             f"{bar}\n"
             f"`{format_duration(pos)} / {format_duration(track.duration)}` · {track.source_name} · 요청 `{track.requester}`\n"
@@ -1084,6 +1095,8 @@ class GuildPlayer:
         )
         if cur_lyric:
             desc += f"\n> 🎤 **{truncate(cur_lyric, 80)}**"
+            if next_lyric:
+                desc += f"\n-# {truncate(next_lyric, 80)}"
         embed = discord.Embed(
             title=track.title,
             url=track.webpage_url,
