@@ -205,11 +205,13 @@ def fetch_youtube_mr_sync(track: Track) -> str:
     # Clean noisy tags like [가사], (M/V), etc.
     clean_title = re.sub(r"[\[\(（［][^\]\)）］]*(가사|lyrics?|m/v|mv|official|audio|live|라이브|1시간|노래방)[^\]\)）］]*[\]\)）］]", "", track.title, flags=re.I)
     clean_title = re.sub(r"\s+", " ", clean_title).strip() or track.title
-    mr_query = f"{clean_title} MR instrumental 반주"
-    print(f"[MR 검색] {mr_query}")
-    candidates = search_tracks_sync(mr_query, limit=6, source="youtube")
+    is_cloud = bool(os.getenv("RENDER") or os.getenv("PORT"))
+    mr_source = "soundcloud" if is_cloud else "youtube"
+    mr_query = f"{clean_title} mr" if is_cloud else f"{clean_title} MR instrumental 반주"
+    print(f"[MR 검색] source={mr_source} query={mr_query}")
+    candidates = search_tracks_sync(mr_query, limit=6, source=mr_source)
     if not candidates:
-        raise RuntimeError("유튜브에서 MR/반주 영상을 찾지 못했어요.")
+        raise RuntimeError(f"{'SoundCloud' if is_cloud else '유튜브'}에서 MR/반주를 찾지 못했어요.")
 
     # Prefer candidates containing MR / instrumental / 반주 / karaoke / 노래방
     mr_keywords = ("mr", "instrumental", "inst", "반주", "노래방", "karaoke", "off vocal")
@@ -223,14 +225,17 @@ def fetch_youtube_mr_sync(track: Track) -> str:
     last_exc = None
     for cand in scored[:3]:
         try:
-            mr_track = download_track_sync(cand.webpage_url, track.requester)
+            mr_track = download_track_sync(cand.webpage_url, track.requester, fallback_query=f"{clean_title} mr")
+            if mr_track.local_path and mr_track.local_path.startswith(("http://", "https://")):
+                print(f"[MR 검색] 스트림 선택됨: {cand.title}")
+                return mr_track.local_path
             shutil.move(mr_track.local_path, cached_mr)
             print(f"[MR 검색] 선택됨: {cand.title}")
             return cached_mr
         except Exception as exc:
             last_exc = exc
             continue
-    raise RuntimeError(f"MR 다운로드 실패: {clean_error(last_exc) if last_exc else '알 수 없음'}")
+    raise RuntimeError(f"MR 불러오기 실패: {clean_error(last_exc) if last_exc else '알 수 없음'}")
 
 
 AUDIO_FILTER_LABELS = {
