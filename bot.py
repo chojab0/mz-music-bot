@@ -1,0 +1,1639 @@
+import asyncio
+import hashlib
+import importlib.util
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from collections import deque
+from dataclasses import dataclass
+from typing import Optional
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+from dotenv import load_dotenv
+import yt_dlp
+
+load_dotenv()
+
+TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
+if not TOKEN or "붙여넣기" in TOKEN:
+    raise SystemExit(
+        "[오류] .env 파일에 DISCORD_TOKEN 을 넣어 주세요! (개발자 포털 → 봇 → 토큰 초기화)"
+    )
+
+CACHE_DIR = os.path.join(tempfile.gettempdir(), "mz_music_bot_cache")
+MR_CACHE_DIR = os.path.join(tempfile.gettempdir(), "mz_music_bot_mr")
+os.makedirs(CACHE_DIR, exist_ok=True)
+os.makedirs(MR_CACHE_DIR, exist_ok=True)
+
+YTDLP_BASE_OPTIONS = {
+    "format": "bestaudio/best/worst",
+    "noplaylist": True,
+    "quiet": True,
+    "no_warnings": True,
+    "no_color": True,
+    "source_address": "0.0.0.0",
+    "retries": 2,
+    "fragment_retries": 2,
+}
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def clean_error(exc: Exception) -> str:
+    return ANSI_RE.sub("", str(exc)).strip()
+
+
+MAX_PLAYLIST_ITEMS = 25
+
+
+def format_duration(seconds: Optional[int]) -> str:
+    if seconds is None:
+        return "라이브"
+    seconds = int(max(0, seconds))
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h}:{m:02d}:{s:02d}"
+    return f"{m}:{s:02d}"
+
+
+def parse_timestamp(raw: str) -> Optional[int]:
+    raw = raw.strip()
+    if raw.isdigit():
+        return int(raw)
+    m = re.fullmatch(r"(?:(\d+):)?(\d{1,2}):(\d{2})", raw)
+    if not m:
+        return None
+    hours = int(m.group(1) or 0)
+    minutes = int(m.group(2))
+    seconds = int(m.group(3))
+    return hours * 3600 + minutes * 60 + seconds
+
+
+def truncate(text: str, max_len: int) -> str:
+    text = text.strip()
+    if len(text) <= max_len:
+        return text
+    return text[: max_len - 1] + "…"
+
+
+def safe_remove(path: Optional[str]):
+    if path and os.path.exists(path):
+        try:
+            os.remove(path)
+        except Exception:
+            pass
+
+
+def detect_source_name(url: str) -> str:
+    low = url.lower()
+    if "soundcloud.com" in low:
+        return "SoundCloud"
+    if "youtube.com" in low or "youtu.be" in low:
+        return "YouTube"
+    return "링크"
+
+
+def is_playlist_url(url: str) -> bool:
+    low = url.lower()
+    if not (low.startswith("http://") or low.startswith("https://")):
+        return False
+    return ("list=" in low and "youtube.com" in low) or "/sets/" in low
+
+
+@dataclass
+class SearchCandidate:
+    title: str
+    webpage_url: str
+    duration: Optional[int]
+    uploader: str
+    source_name: str
+    thumbnail: Optional[str]
+
+
+@dataclass
+class Track:
+    title: str
+    webpage_url: str
+    duration: Optional[int]
+    thumbnail: Optional[str]
+    requester: str
+    uploader: str = ""
+    source_name: str = "YouTube"
+    local_path: Optional[str] = None
+    mr_path: Optional[str] = None
+    mr_mode: Optional[str] = None  # "ai" | "yt_mr" | None
+
+
+def demucs_available() -> bool:
+    return importlib.util.find_spec("demucs") is not None
+
+
+def get_mr_cache_path(url: str, kind: str = "ai") -> str:
+    digest = hashlib.sha1(url.encode("utf-8", errors="ignore")).hexdigest()[:16]
+    ext = "wav" if kind == "ai" else "m4a"
+    return os.path.join(MR_CACHE_DIR, f"{kind}_{digest}.{ext}")
+
+
+def separate_vocals_demucs_sync(track: Track) -> str:
+    if not track.local_path or not os.path.exists(track.local_path):
+        raise RuntimeError("원본 오디오 파일이 없어요.")
+    out_file = get_mr_cache_path(track.webpage_url, "ai")
+    if os.path.exists(out_file) and os.path.getsize(out_file) > 10000:
+        return out_file
+
+    use_cuda = False
+    try:
+        import torch
+        use_cuda = bool(torch.cuda.is_available())
+    except Exception:
+        use_cuda = False
+
+    work_dir = os.path.join(MR_CACHE_DIR, f"job_{uuid.uuid4().hex[:8]}")
+    os.makedirs(work_dir, exist_ok=True)
+    try:
+        cmd = [
+            sys.executable, "-m", "demucs",
+            "--two-stems=vocals",
+            "-n", "htdemucs",
+            "-d", "cuda" if use_cuda else "cpu",
+            "--shifts", "0",
+            "--overlap", "0.1",
+            "-o", work_dir,
+            track.local_path,
+        ]
+        dev_label = "GPU(CUDA)" if use_cuda else "CPU"
+        print(f"[AI 보컬 분리] {dev_label} 모드 시작: {track.title}")
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        if proc.returncode != 0:
+            err_tail = (proc.stderr or proc.stdout or "")[-300:]
+            raise RuntimeError(f"demucs 실패: {err_tail.strip()}")
+
+        # Find no_vocals.wav inside work_dir
+        found = None
+        for root, _, files in os.walk(work_dir):
+            for f in files:
+                if f.lower().startswith("no_vocals."):
+                    found = os.path.join(root, f)
+                    break
+            if found:
+                break
+        if not found:
+            raise RuntimeError("no_vocals 출력 파일을 찾지 못했습니다.")
+        shutil.move(found, out_file)
+        print(f"[AI 보컬 분리] 완료: {track.title} -> {out_file}")
+        return out_file
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def fetch_youtube_mr_sync(track: Track) -> str:
+    cached_mr = get_mr_cache_path(track.webpage_url, "yt_mr")
+    if os.path.exists(cached_mr) and os.path.getsize(cached_mr) > 10000:
+        return cached_mr
+
+    # Clean noisy tags like [가사], (M/V), etc.
+    clean_title = re.sub(r"[\[\(（［][^\]\)）］]*(가사|lyrics?|m/v|mv|official|audio|live|라이브|1시간|노래방)[^\]\)）］]*[\]\)）］]", "", track.title, flags=re.I)
+    clean_title = re.sub(r"\s+", " ", clean_title).strip() or track.title
+    mr_query = f"{clean_title} MR instrumental 반주"
+    print(f"[MR 검색] {mr_query}")
+    candidates = search_tracks_sync(mr_query, limit=6, source="youtube")
+    if not candidates:
+        raise RuntimeError("유튜브에서 MR/반주 영상을 찾지 못했어요.")
+
+    # Prefer candidates containing MR / instrumental / 반주 / karaoke / 노래방
+    mr_keywords = ("mr", "instrumental", "inst", "반주", "노래방", "karaoke", "off vocal")
+    scored = sorted(
+        candidates,
+        key=lambda c: (
+            0 if any(k in c.title.lower() for k in mr_keywords) else 1,
+            abs((c.duration or 0) - (track.duration or 0)) if (c.duration and track.duration) else 9999,
+        ),
+    )
+    last_exc = None
+    for cand in scored[:3]:
+        try:
+            mr_track = download_track_sync(cand.webpage_url, track.requester)
+            shutil.move(mr_track.local_path, cached_mr)
+            print(f"[MR 검색] 선택됨: {cand.title}")
+            return cached_mr
+        except Exception as exc:
+            last_exc = exc
+            continue
+    raise RuntimeError(f"MR 다운로드 실패: {clean_error(last_exc) if last_exc else '알 수 없음'}")
+
+
+AUDIO_FILTER_LABELS = {
+    "off": "기본",
+    "bass": "베이스 부스트",
+    "nightcore": "나이트코어",
+    "slowreverb": "슬로우&리버브",
+}
+
+AUDIO_FILTER_CHAINS = {
+    "off": "",
+    "bass": "aresample=48000,bass=g=15:f=90:w=0.6,volume=0.8",
+    "nightcore": "aresample=48000,asetrate=48000*1.25,aresample=48000,atempo=1.0",
+    "slowreverb": "aresample=48000,asetrate=48000*0.84,aresample=48000,aecho=0.8:0.88:60|90:0.45|0.3",
+}
+
+
+def make_progress_bar(pos: int, total: Optional[int], length: int = 12) -> str:
+    if not total or total <= 0:
+        return "🔴 LIVE"
+    ratio = max(0.0, min(1.0, pos / total))
+    idx = min(length - 1, int(ratio * length))
+    return "▬" * idx + "●" + "▬" * (length - idx - 1)
+
+
+def build_ffmpeg_options(seek_seconds: int = 0, audio_filter: str = "off") -> dict:
+    before_parts = ["-nostdin", "-threads 2"]
+    if seek_seconds > 0:
+        before_parts.append(f"-ss {max(0, int(seek_seconds))}")
+    opts = "-vn -ar 48000 -ac 2"
+    chain = AUDIO_FILTER_CHAINS.get(audio_filter, "")
+    if chain:
+        # No double quotes needed (no spaces inside chain) - avoids Windows shlex/CreateProcess quirks
+        opts += f" -af {chain}"
+    return {
+        "before_options": " ".join(before_parts),
+        "options": opts,
+    }
+
+
+def build_search_embed(query: str, source_name: str, candidates: list[SearchCandidate]) -> discord.Embed:
+    lines = []
+    for idx, c in enumerate(candidates, start=1):
+        safe_title = c.title.replace("[", "［").replace("]", "］").replace("*", "")
+        short_title = truncate(safe_title, 28)
+        lines.append(f"**{idx}.** [{short_title}]({c.webpage_url}) ({format_duration(c.duration)})")
+    embed = discord.Embed(
+        title=f"`{query}` 검색 결과",
+        description=f"{source_name}에서 찾은 {len(candidates)}곡\n\n" + "\n".join(lines),
+        color=discord.Color.from_rgb(25, 25, 28),
+    )
+    return embed
+
+
+def search_tracks_sync(query: str, limit: int = 10, source: str = "youtube") -> list[SearchCandidate]:
+    opts = dict(YTDLP_BASE_OPTIONS)
+    opts["extract_flat"] = "in_playlist"
+    if source == "soundcloud":
+        prefix = f"scsearch{limit}:{query.strip()}"
+        source_name = "SoundCloud"
+    else:
+        prefix = f"ytsearch{limit}:{query.strip()}"
+        source_name = "YouTube"
+
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(prefix, download=False)
+        entries = [e for e in (info.get("entries") or []) if e]
+        results: list[SearchCandidate] = []
+        for e in entries[:limit]:
+            url = e.get("url") or e.get("webpage_url")
+            if not url:
+                continue
+            if not url.startswith("http") and source != "soundcloud":
+                url = f"https://www.youtube.com/watch?v={url}"
+            results.append(
+                SearchCandidate(
+                    title=e.get("title") or "제목 없음",
+                    webpage_url=url,
+                    duration=e.get("duration"),
+                    uploader=e.get("uploader") or e.get("channel") or "",
+                    source_name=source_name,
+                    thumbnail=e.get("thumbnail"),
+                )
+            )
+        return results
+
+
+def fetch_playlist_tracks_sync(url: str, requester: str, limit: int = MAX_PLAYLIST_ITEMS) -> tuple[str, list[Track]]:
+    opts = dict(YTDLP_BASE_OPTIONS)
+    opts["noplaylist"] = False
+    opts["extract_flat"] = "in_playlist"
+    opts["playlistend"] = limit
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url.strip(), download=False)
+        pl_title = info.get("title") or "재생목록"
+        entries = [e for e in (info.get("entries") or []) if e]
+        tracks: list[Track] = []
+        for e in entries[:limit]:
+            entry_url = e.get("url") or e.get("webpage_url")
+            if not entry_url:
+                continue
+            if not entry_url.startswith("http"):
+                entry_url = f"https://www.youtube.com/watch?v={entry_url}"
+            tracks.append(
+                Track(
+                    title=e.get("title") or "제목 없음",
+                    webpage_url=entry_url,
+                    duration=e.get("duration"),
+                    thumbnail=e.get("thumbnail"),
+                    requester=requester,
+                    uploader=e.get("uploader") or e.get("channel") or "",
+                    source_name=detect_source_name(entry_url),
+                    local_path=None,
+                )
+            )
+        return pl_title, tracks
+
+
+def download_track_sync(url: str, requester: str) -> Track:
+    client_attempts = [
+        None,
+        ["mweb"],
+        ["web_safari"],
+        ["ios"],
+        ["android"],
+        ["tv"],
+    ]
+    last_exc: Optional[Exception] = None
+    for clients in client_attempts:
+        opts = dict(YTDLP_BASE_OPTIONS)
+        opts["outtmpl"] = os.path.join(CACHE_DIR, f"{uuid.uuid4().hex}.%(ext)s")
+        if clients:
+            opts["extractor_args"] = {"youtube": {"player_client": clients}}
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url.strip(), download=True)
+                if "entries" in info:
+                    entries = [e for e in info["entries"] if e]
+                    if not entries:
+                        raise RuntimeError("검색 결과가 없어요.")
+                    info = entries[0]
+
+                local_path = None
+                if info.get("requested_downloads"):
+                    local_path = info["requested_downloads"][0].get("filepath")
+                if not local_path:
+                    local_path = ydl.prepare_filename(info)
+
+                if not local_path or not os.path.exists(local_path):
+                    raise RuntimeError("오디오 파일 다운로드 실패")
+
+                webpage_url = info.get("webpage_url") or url
+                return Track(
+                    title=info.get("title") or "알 수 없는 곡",
+                    local_path=local_path,
+                    webpage_url=webpage_url,
+                    duration=info.get("duration"),
+                    thumbnail=info.get("thumbnail"),
+                    requester=requester,
+                    uploader=info.get("uploader") or "",
+                    source_name=detect_source_name(webpage_url),
+                )
+        except Exception as exc:
+            last_exc = exc
+            msg = clean_error(exc).lower()
+            is_yt = "youtube.com" in url.lower() or "youtu.be" in url.lower()
+            retryable = any(k in msg for k in ("403", "forbidden", "requested format", "sign in", "drm", "unavailable"))
+            if is_yt and retryable:
+                print(f"[재시도] client={clients or 'default'} 실패 ({msg[:60]}) → 다음 클라이언트 시도")
+                continue
+            raise
+    if last_exc:
+        raise last_exc
+    raise RuntimeError("오디오 다운로드 실패")
+
+
+def ensure_track_downloaded_sync(track: Track) -> Track:
+    if track.local_path and os.path.exists(track.local_path):
+        return track
+    dl = download_track_sync(track.webpage_url, track.requester)
+    track.local_path = dl.local_path
+    track.title = dl.title or track.title
+    track.duration = dl.duration or track.duration
+    track.thumbnail = dl.thumbnail or track.thumbnail
+    track.uploader = dl.uploader or track.uploader
+    track.source_name = dl.source_name
+    return track
+
+
+LOOP_LABELS = {
+    "off": "끄기",
+    "one": "한 곡 반복",
+    "all": "전체 반복",
+}
+
+
+class PlayerControlsView(discord.ui.View):
+    def __init__(self, player: "GuildPlayer"):
+        super().__init__(timeout=None)
+        self.player = player
+        self._sync_labels()
+
+    def _sync_labels(self):
+        vc = self.player.get_vc()
+        is_paused = bool(vc and vc.is_paused())
+        self.pause_resume_btn.label = "계속" if is_paused else "일시정지"
+        self.pause_resume_btn.emoji = "▶️" if is_paused else "⏸️"
+
+        loop_mode = self.player.loop_mode
+        if loop_mode == "one":
+            self.loop_btn.label = "한 곡"
+            self.loop_btn.style = discord.ButtonStyle.success
+        elif loop_mode == "all":
+            self.loop_btn.label = "전체"
+            self.loop_btn.style = discord.ButtonStyle.primary
+        else:
+            self.loop_btn.label = "반복"
+            self.loop_btn.style = discord.ButtonStyle.secondary
+
+        self.sing_btn.style = (
+            discord.ButtonStyle.success if self.player.sing_mode else discord.ButtonStyle.secondary
+        )
+        self.sing_btn.label = "씽 모드 ON" if self.player.sing_mode else "씽 모드"
+
+        self.autoplay_btn.style = (
+            discord.ButtonStyle.primary if self.player.autoplay else discord.ButtonStyle.secondary
+        )
+        self.autoplay_btn.label = "자동재생 ON" if self.player.autoplay else "자동재생"
+
+    async def _check_same_voice(self, interaction: discord.Interaction) -> bool:
+        vc = self.player.get_vc()
+        if not interaction.user.voice or not interaction.user.voice.channel:
+            await interaction.response.send_message("먼저 음성 채널에 들어가 있어 줘!", ephemeral=True)
+            return False
+        if vc and vc.channel.id != interaction.user.voice.channel.id:
+            await interaction.response.send_message("봇이랑 같은 음성 채널에 있어야 조작할 수 있어!", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="일시정지", emoji="⏸️", style=discord.ButtonStyle.secondary, row=0)
+    async def pause_resume_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await self._check_same_voice(interaction):
+            return
+        vc = self.player.get_vc()
+        if not vc or not self.player.current:
+            await interaction.response.send_message("지금 재생 중인 곡이 없어!", ephemeral=True)
+            return
+        if vc.is_playing():
+            vc.pause()
+            self.player.mark_paused()
+        elif vc.is_paused():
+            vc.resume()
+            self.player.mark_resumed()
+        self._sync_labels()
+        await interaction.response.edit_message(embed=self.player.make_now_playing_embed(), view=self)
+
+    @discord.ui.button(label="스킵", emoji="⏭️", style=discord.ButtonStyle.secondary, row=0)
+    async def skip_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await self._check_same_voice(interaction):
+            return
+        vc = self.player.get_vc()
+        if not vc or not (vc.is_playing() or vc.is_paused()):
+            await interaction.response.send_message("넘길 곡이 없어!", ephemeral=True)
+            return
+        self.player.skip_once = True
+        vc.stop()
+        await interaction.response.defer()
+
+    @discord.ui.button(label="반복", emoji="🔁", style=discord.ButtonStyle.secondary, row=0)
+    async def loop_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await self._check_same_voice(interaction):
+            return
+        order = ["off", "one", "all"]
+        next_idx = (order.index(self.player.loop_mode) + 1) % len(order)
+        self.player.loop_mode = order[next_idx]
+        self._sync_labels()
+        await interaction.response.edit_message(embed=self.player.make_now_playing_embed(), view=self)
+
+    @discord.ui.button(label="셔플", emoji="🔀", style=discord.ButtonStyle.secondary, row=0)
+    async def shuffle_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await self._check_same_voice(interaction):
+            return
+        if len(self.player.queue) < 2:
+            await interaction.response.send_message("섞을 곡이 2곡 이상 있어야 해!", ephemeral=True)
+            return
+        items = list(self.player.queue)
+        random.shuffle(items)
+        self.player.queue = deque(items)
+        await interaction.response.send_message(f"🔀 대기열 {len(items)}곡 섞었어!", ephemeral=True)
+
+    @discord.ui.button(label="정지", emoji="⏹️", style=discord.ButtonStyle.danger, row=0)
+    async def stop_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await self._check_same_voice(interaction):
+            return
+        await interaction.response.defer()
+        await self.player.stop_and_clear()
+
+    @discord.ui.button(label="-10%", emoji="🔉", style=discord.ButtonStyle.secondary, row=1)
+    async def vol_down_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await self._check_same_voice(interaction):
+            return
+        self.player.set_volume(self.player.volume_pct - 10)
+        self._sync_labels()
+        await interaction.response.edit_message(embed=self.player.make_now_playing_embed(), view=self)
+
+    @discord.ui.button(label="+10%", emoji="🔊", style=discord.ButtonStyle.secondary, row=1)
+    async def vol_up_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await self._check_same_voice(interaction):
+            return
+        self.player.set_volume(self.player.volume_pct + 10)
+        self._sync_labels()
+        await interaction.response.edit_message(embed=self.player.make_now_playing_embed(), view=self)
+
+    @discord.ui.button(label="씽 모드", emoji="🎤", style=discord.ButtonStyle.secondary, row=1)
+    async def sing_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await self._check_same_voice(interaction):
+            return
+        if not self.player.current:
+            await interaction.response.send_message("지금 재생 중인 곡이 없어!", ephemeral=True)
+            return
+        if self.player.sing_mode:
+            await interaction.response.defer()
+            self.player.sing_mode = False
+            await self.player.restart_current_at(self.player.get_position())
+            self._sync_labels()
+            await interaction.message.edit(embed=self.player.make_now_playing_embed(), view=self)
+            return
+
+        await interaction.response.defer()
+        async def _clear_status_text(msg: Optional[discord.Message]):
+            if msg:
+                try:
+                    await msg.edit(content=None, embed=self.player.make_now_playing_embed(), view=self)
+                except Exception as exc:
+                    print(f"[카드 상태 지우기 실패] {exc}")
+        try:
+            mode_label, seek_pos = await self.player.enable_sing_mode_for_current(interaction)
+        except Exception as exc:
+            if self.player.now_playing_message:
+                try:
+                    await self.player.now_playing_message.edit(
+                        content=f"씽 모드 실패: `{clean_error(exc)}`",
+                        embed=self.player.make_now_playing_embed(),
+                        view=self,
+                    )
+                except Exception:
+                    pass
+            return
+        self._sync_labels()
+        edited = False
+        try:
+            if self.player.now_playing_message:
+                await self.player.now_playing_message.edit(
+                    content=f"🎤 씽 모드 ON · **{mode_label}** 적용!",
+                    embed=self.player.make_now_playing_embed(),
+                    view=self,
+                )
+                edited = True
+        except Exception as exc:
+            print(f"[카드 수정 실패] {exc}")
+        if not edited and self.player.current:
+            channel = interaction.channel
+            if channel:
+                try:
+                    self.player.now_playing_message = await channel.send(
+                        content=f"🎤 씽 모드 ON · **{mode_label}** 적용!",
+                        embed=self.player.make_now_playing_embed(),
+                        view=self,
+                    )
+                    self.player.start_progress_loop()
+                except Exception as exc:
+                    print(f"[카드 재전송 실패] {exc}")
+        # 2.5초 뒤 메시지 삭제가 아닌 상단 안내 문구만 깔끔하게 비움 (카드는 절대 삭제 안 됨!)
+        await asyncio.sleep(2.5)
+        if self.player.current and self.player.now_playing_message:
+            await _clear_status_text(self.player.now_playing_message)
+
+    @discord.ui.button(label="자동재생", emoji="📻", style=discord.ButtonStyle.secondary, row=1)
+    async def autoplay_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await self._check_same_voice(interaction):
+            return
+        self.player.autoplay = not self.player.autoplay
+        self._sync_labels()
+        await interaction.response.edit_message(embed=self.player.make_now_playing_embed(), view=self)
+
+    @discord.ui.button(label="대기열", emoji="📜", style=discord.ButtonStyle.secondary, row=2)
+    async def queue_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        embed = self.player.make_queue_embed()
+        if not embed:
+            await interaction.response.send_message("대기열이 비어 있어!", ephemeral=True)
+            return
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+class GuildPlayer:
+    def __init__(self, bot: commands.Bot, guild_id: int):
+        self.bot = bot
+        self.guild_id = guild_id
+        self.queue: deque[Track] = deque()
+        self.current: Optional[Track] = None
+        self.text_channel_id: Optional[int] = None
+        self.now_playing_message: Optional[discord.Message] = None
+        self.lock = asyncio.Lock()
+
+        self.volume_pct: int = 50
+        self.loop_mode: str = "off"  # off | one | all
+        self.sing_mode: bool = False
+        self.audio_filter: str = "off"  # off | bass | nightcore | slowreverb
+        self.autoplay: bool = False
+        self.last_played_track: Optional[Track] = None
+        self.recent_urls: deque[str] = deque(maxlen=20)
+        self.progress_task: Optional[asyncio.Task] = None
+        self.skip_once: bool = False
+        self.play_gen: int = 0
+
+        self.play_started_at: float = 0.0
+        self.play_offset: float = 0.0
+        self.paused_at: Optional[float] = None
+
+    def get_vc(self) -> Optional[discord.VoiceClient]:
+        guild = self.bot.get_guild(self.guild_id)
+        return guild.voice_client if guild else None
+
+    def get_position(self) -> int:
+        if not self.current:
+            return 0
+        if self.paused_at is not None:
+            return int(max(0.0, self.play_offset + (self.paused_at - self.play_started_at)))
+        if self.play_started_at <= 0:
+            return int(max(0.0, self.play_offset))
+        return int(max(0.0, self.play_offset + (time.monotonic() - self.play_started_at)))
+
+    def mark_paused(self):
+        if self.paused_at is None:
+            self.paused_at = time.monotonic()
+
+    def mark_resumed(self):
+        if self.paused_at is not None:
+            paused_dur = time.monotonic() - self.paused_at
+            self.play_started_at += paused_dur
+            self.paused_at = None
+
+    def set_volume(self, pct: int):
+        self.volume_pct = max(0, min(200, int(pct)))
+        vc = self.get_vc()
+        if vc and vc.source and isinstance(vc.source, discord.PCMVolumeTransformer):
+            vc.source.volume = self.volume_pct / 100.0
+
+    def make_now_playing_embed(self) -> discord.Embed:
+        track = self.current
+        if not track:
+            return discord.Embed(title="재생 중인 곡 없음", color=discord.Color.from_rgb(25, 25, 28))
+        pos = self.get_position()
+        badges = [f"🔊 {self.volume_pct}%", f"🔁 {LOOP_LABELS[self.loop_mode]}"]
+        if self.audio_filter != "off":
+            badges.append(f"🎧 {AUDIO_FILTER_LABELS[self.audio_filter]}")
+        if self.autoplay:
+            badges.append("📻 자동재생")
+        if self.sing_mode:
+            mode_tag = (
+                "AI MR" if (track.mr_mode == "ai")
+                else ("YouTube MR" if track.mr_mode == "yt_mr" else "ON")
+            )
+            badges.append(f"🎤 씽 모드 ({mode_tag})")
+        if self.queue:
+            badges.append(f"대기 {len(self.queue)}곡")
+
+        bar = make_progress_bar(pos, track.duration)
+        embed = discord.Embed(
+            title=track.title,
+            url=track.webpage_url,
+            description=(
+                f"{bar}\n"
+                f"`{format_duration(pos)} / {format_duration(track.duration)}` · {track.source_name} · 요청 `{track.requester}`\n"
+                + " · ".join(badges)
+            ),
+            color=discord.Color.from_rgb(30, 215, 96) if self.sing_mode else discord.Color.from_rgb(25, 25, 28),
+        )
+        embed.set_author(name="지금 재생 중")
+        if track.uploader:
+            embed.set_footer(text=track.uploader)
+        if track.thumbnail:
+            embed.set_thumbnail(url=track.thumbnail)
+        return embed
+
+    def make_queue_embed(self) -> Optional[discord.Embed]:
+        lines = []
+        if self.current:
+            safe_cur = self.current.title.replace("[", "［").replace("]", "］").replace("*", "")
+            lines.append(
+                f"**재생 중:** [{truncate(safe_cur, 42)}]({self.current.webpage_url}) (`{format_duration(self.current.duration)}`)"
+            )
+        if self.queue:
+            for idx, t in enumerate(list(self.queue)[:15], start=1):
+                safe_t = t.title.replace("[", "［").replace("]", "］").replace("*", "")
+                lines.append(
+                    f"`{idx}.` [{truncate(safe_t, 42)}]({t.webpage_url}) (`{format_duration(t.duration)}`)"
+                )
+            if len(self.queue) > 15:
+                lines.append(f"...외 {len(self.queue) - 15}곡")
+        if not lines:
+            return None
+        embed = discord.Embed(
+            title=f"대기열 · 🔁 {LOOP_LABELS[self.loop_mode]} · 🔊 {self.volume_pct}%",
+            description="\n".join(lines),
+            color=discord.Color.from_rgb(25, 25, 28),
+        )
+        return embed
+
+    def _active_audio_path(self, track: Track) -> Optional[str]:
+        if self.sing_mode and track.mr_path and os.path.exists(track.mr_path):
+            return track.mr_path
+        return track.local_path
+
+    def _make_source_sync(self, path: str, seek_seconds: int) -> discord.PCMVolumeTransformer:
+        opts = build_ffmpeg_options(seek_seconds=seek_seconds, audio_filter=self.audio_filter)
+        print(f"[재생 파이프] filter={self.audio_filter} seek={seek_seconds}s opts={opts['options']}")
+        audio = discord.FFmpegPCMAudio(path, **opts)
+        return discord.PCMVolumeTransformer(audio, volume=self.volume_pct / 100.0)
+
+    def start_progress_loop(self):
+        self.stop_progress_loop()
+        self.progress_task = asyncio.create_task(self._progress_loop(self.play_gen))
+
+    def stop_progress_loop(self):
+        if self.progress_task and not self.progress_task.done():
+            self.progress_task.cancel()
+        self.progress_task = None
+
+    async def _progress_loop(self, gen: int):
+        try:
+            while gen == self.play_gen:
+                await asyncio.sleep(5.0)
+                if gen != self.play_gen:
+                    break
+                vc = self.get_vc()
+                if not vc or not vc.is_connected() or not self.current or not self.now_playing_message:
+                    break
+                if vc.is_paused():
+                    continue
+                try:
+                    await self.now_playing_message.edit(embed=self.make_now_playing_embed())
+                except Exception:
+                    break
+        except asyncio.CancelledError:
+            pass
+
+    async def _queue_autoplay_track(self) -> bool:
+        seed = self.last_played_track
+        if not seed:
+            return False
+        artist_hint = seed.uploader.replace("- Topic", "").strip()
+        clean_title = re.sub(r"[\[\(（［][^\]\)）］]*(가사|lyrics?|m/v|mv|official|audio|live|라이브|1시간)[^\]\)）］]*[\]\)）］]", "", seed.title, flags=re.I)
+        query = f"{artist_hint} {clean_title} 노래 추천" if artist_hint else f"{clean_title} 비슷한 노래"
+        try:
+            candidates = await asyncio.to_thread(search_tracks_sync, query.strip(), 8, "youtube")
+        except Exception as exc:
+            print(f"[자동재생 검색 실패] {clean_error(exc)}")
+            return False
+
+        for c in candidates:
+            if c.webpage_url in self.recent_urls:
+                continue
+            if c.duration and (c.duration < 60 or c.duration > 600):
+                continue
+            self.queue.append(
+                Track(
+                    title=c.title,
+                    webpage_url=c.webpage_url,
+                    duration=c.duration,
+                    thumbnail=c.thumbnail,
+                    requester="자동재생",
+                    uploader=c.uploader,
+                    source_name="YouTube",
+                )
+            )
+            print(f"[자동재생] 다음 곡 선택: {c.title}")
+            return True
+        return False
+
+    async def prepare_mr_for_track(self, track: Track, notify_cb=None) -> str:
+        # 1) Reuse cached AI MR first
+        ai_cache = get_mr_cache_path(track.webpage_url, "ai")
+        if os.path.exists(ai_cache) and os.path.getsize(ai_cache) > 10000:
+            track.mr_path = ai_cache
+            track.mr_mode = "ai"
+            return "AI 보컬 분리 (캐시)"
+
+        # 2) Try demucs AI vocal separation
+        if demucs_available():
+            if notify_cb:
+                await notify_cb("보컬 제거 중...")
+            try:
+                mr_file = await asyncio.to_thread(separate_vocals_demucs_sync, track)
+                track.mr_path = mr_file
+                track.mr_mode = "ai"
+                return "AI 보컬 분리 (demucs)"
+            except Exception as exc:
+                print(f"[AI 보컬 분리 실패 → MR 검색 전환] {clean_error(exc)}")
+                if notify_cb:
+                    await notify_cb("AI 분리에 실패해서 유튜브 MR/반주를 찾는 중이야...")
+        else:
+            if notify_cb:
+                await notify_cb("`demucs` 미설치라 유튜브 MR/반주를 찾는 중이야... (`install_ai_mr.bat` 실행 시 AI 분리 ON!)")
+
+        # 3) Fallback: YouTube MR / instrumental search
+        mr_file = await asyncio.to_thread(fetch_youtube_mr_sync, track)
+        track.mr_path = mr_file
+        track.mr_mode = "yt_mr"
+        return "유튜브 MR/반주"
+
+    async def enable_sing_mode_for_current(self, interaction: discord.Interaction) -> tuple[str, int]:
+        track = self.current or self.last_played_track
+        if not track:
+            raise RuntimeError("지금 재생 중인 곡이 없어!")
+
+        async def notify(text: str):
+            try:
+                await interaction.edit_original_response(content=text)
+            except Exception:
+                pass
+
+        label = await self.prepare_mr_for_track(track, notify_cb=notify)
+        self.sing_mode = True
+        vc = self.get_vc()
+        # AI 분리 기다리는 사이 원곡이 끝났어도 MR로 새 재생 카드 띄워 다시 재생!
+        if self.current is None or not vc or not vc.is_connected() or not self.now_playing_message:
+            self.current = track
+            seek_pos = 0
+            if vc and vc.is_connected():
+                await self.restart_current_at(0)
+            channel = self.bot.get_channel(self.text_channel_id) if self.text_channel_id else interaction.channel
+            if channel:
+                old_msg = self.now_playing_message
+                try:
+                    new_msg = await channel.send(
+                        embed=self.make_now_playing_embed(), view=PlayerControlsView(self)
+                    )
+                    self.now_playing_message = new_msg
+                    if old_msg and old_msg.id != new_msg.id:
+                        try:
+                            print(f"[카드 교체] reason=sing_mode_recreate old={old_msg.id} new={new_msg.id}")
+                            await old_msg.delete()
+                        except Exception:
+                            pass
+                    self.start_progress_loop()
+                except Exception as exc:
+                    print(f"[카드 재전송 실패] {exc}")
+            return label, seek_pos
+
+        # AI MR matches the exact timestamp; YouTube MR starts cleanly from 0:00
+        seek_pos = self.get_position() if track.mr_mode == "ai" else 0
+        await self.restart_current_at(seek_pos)
+        return label, seek_pos
+
+    def _make_after(self, finished_track: Track, gen: int):
+        def after_play(error):
+            if error:
+                print(f"[재생 오류] {error}")
+            # 이전 세대(재시작/정지/씽모드 전환)에서 넘어온 콜백은 완전히 무시
+            if gen != self.play_gen:
+                return
+            fut = asyncio.run_coroutine_threadsafe(
+                self._handle_track_end(finished_track, gen), self.bot.loop
+            )
+            try:
+                fut.result()
+            except Exception as exc:
+                print(f"[다음 곡 오류] {exc}")
+
+        return after_play
+
+    async def _handle_track_end(self, finished_track: Track, gen: int):
+        if gen != self.play_gen:
+            return
+        skipped = self.skip_once
+        self.skip_once = False
+
+        if not skipped and self.loop_mode == "one":
+            self.queue.appendleft(finished_track)
+        elif self.loop_mode == "all":
+            self.queue.append(finished_track)
+        else:
+            safe_remove(finished_track.local_path)
+            finished_track.local_path = None
+
+        await self.play_next()
+
+    async def restart_current_at(self, seek_seconds: int):
+        vc = self.get_vc()
+        if not vc or not vc.is_connected() or not self.current:
+            return
+        active_path = self._active_audio_path(self.current)
+        if not active_path:
+            return
+        seek_seconds = max(0, int(seek_seconds))
+        if self.current.duration:
+            seek_seconds = min(seek_seconds, max(0, int(self.current.duration) - 1))
+
+        was_paused = vc.is_paused()
+        self.play_gen += 1
+        my_gen = self.play_gen
+        if vc.is_playing() or vc.is_paused():
+            vc.stop()
+        for _ in range(10):
+            if not (vc.is_playing() or vc.is_paused()):
+                break
+            await asyncio.sleep(0.05)
+
+        source = await asyncio.to_thread(
+            self._make_source_sync, active_path, seek_seconds
+        )
+        self.play_offset = float(seek_seconds)
+        self.play_started_at = time.monotonic()
+        self.paused_at = self.play_started_at if was_paused else None
+        vc.play(source, after=self._make_after(self.current, my_gen))
+        if was_paused:
+            vc.pause()
+        self.start_progress_loop()
+
+    async def delete_now_playing_message(self, reason: str = "unspecified", force: bool = False):
+        vc = self.get_vc()
+        # 재생 중에는 명시적 교체(force=True)가 아닌 이상 절대 카드를 지우지 않음
+        if not force and vc and vc.is_connected() and (vc.is_playing() or vc.is_paused()):
+            print(f"[카드 보호] 재생 중이라 삭제 생략 (reason={reason})")
+            return
+        msg = self.now_playing_message
+        self.now_playing_message = None
+        if msg is not None:
+            try:
+                print(f"[카드 삭제] reason={reason}")
+                await msg.delete()
+            except Exception:
+                pass
+
+    async def stop_and_clear(self):
+        self.play_gen += 1
+        self.stop_progress_loop()
+        self.loop_mode = "off"
+        while self.queue:
+            t = self.queue.popleft()
+            safe_remove(t.local_path)
+            t.local_path = None
+        if self.current:
+            safe_remove(self.current.local_path)
+            self.current = None
+        vc = self.get_vc()
+        if vc and (vc.is_playing() or vc.is_paused()):
+            vc.stop()
+        await self.delete_now_playing_message(reason="stop_and_clear", force=True)
+
+    async def play_next(self):
+        async with self.lock:
+            vc = self.get_vc()
+            if not vc or not vc.is_connected():
+                if self.current:
+                    safe_remove(self.current.local_path)
+                self.current = None
+                while self.queue:
+                    t = self.queue.popleft()
+                    safe_remove(t.local_path)
+                await self.delete_now_playing_message()
+                return
+
+            if not self.queue:
+                if self.autoplay and await self._queue_autoplay_track():
+                    pass
+                else:
+                    self.current = None
+                    self.stop_progress_loop()
+                    await self.delete_now_playing_message()
+                    return
+
+            track = self.queue.popleft()
+            self.last_played_track = track
+            self.recent_urls.append(track.webpage_url)
+            try:
+                track = await asyncio.to_thread(ensure_track_downloaded_sync, track)
+            except Exception as exc:
+                print(f"[다운로드 오류] {track.title}: {exc}")
+                channel = self.bot.get_channel(self.text_channel_id) if self.text_channel_id else None
+                if channel:
+                    await channel.send(f"`{track.title}` 불러오기 실패: `{exc}`")
+                self.current = None
+                asyncio.create_task(self.play_next())
+                return
+
+            self.play_gen += 1
+            my_gen = self.play_gen
+            self.current = track
+            self.play_offset = 0.0
+            self.play_started_at = time.monotonic()
+            self.paused_at = None
+
+            try:
+                if self.sing_mode:
+                    try:
+                        await self.prepare_mr_for_track(track)
+                    except Exception as exc:
+                        print(f"[다음 곡 MR 준비 실패 → 원곡 재생] {clean_error(exc)}")
+                active_path = self._active_audio_path(track)
+                source = await asyncio.to_thread(
+                    self._make_source_sync, active_path, 0
+                )
+                vc.play(source, after=self._make_after(track, my_gen))
+            except Exception as exc:
+                safe_remove(track.local_path)
+                track.local_path = None
+                self.current = None
+                print(f"[FFmpeg 오류] {exc}")
+                channel = self.bot.get_channel(self.text_channel_id) if self.text_channel_id else None
+                if channel:
+                    await channel.send(f"재생 실패: `{exc}`")
+                return
+
+            print(f"[재생 시작] {track.title}")
+            channel = self.bot.get_channel(self.text_channel_id) if self.text_channel_id else None
+            if channel:
+                old_msg = self.now_playing_message
+                view = PlayerControlsView(self)
+                try:
+                    new_msg = await channel.send(
+                        embed=self.make_now_playing_embed(), view=view
+                    )
+                    self.now_playing_message = new_msg
+                    if old_msg and old_msg.id != new_msg.id:
+                        try:
+                            print(f"[카드 교체] reason=new_track old={old_msg.id} new={new_msg.id}")
+                            await old_msg.delete()
+                        except Exception:
+                            pass
+                    self.start_progress_loop()
+                except Exception as exc:
+                    print(f"[카드 전송 실패] {exc}")
+
+
+intents = discord.Intents.default()
+intents.message_content = True
+
+
+class MusicBot(commands.Bot):
+    def __init__(self):
+        super().__init__(command_prefix="!", intents=intents)
+        self.players: dict[int, GuildPlayer] = {}
+        self.leave_tasks: dict[int, asyncio.Task] = {}
+
+    def get_player(self, guild_id: int) -> GuildPlayer:
+        if guild_id not in self.players:
+            self.players[guild_id] = GuildPlayer(self, guild_id)
+        return self.players[guild_id]
+
+    async def setup_hook(self):
+        await self.tree.sync()
+
+    async def on_ready(self):
+        print(f"로그인 완료: {self.user} (ID: {self.user.id})")
+        if not shutil.which("ffmpeg"):
+            print("[주의] ffmpeg 가 PATH 에 없습니다. winget install Gyan.FFmpeg 로 설치해 주세요.")
+        else:
+            print(f"[확인] ffmpeg 경로: {shutil.which('ffmpeg')}")
+
+    def _count_humans_in_vc(self, guild: discord.Guild, vc: discord.VoiceClient) -> int:
+        channel = guild.get_channel(vc.channel.id) or vc.channel
+        # voice_states 는 intents.members 가 꺼져 있어도 게이트웨이에서 실시간으로 정확함
+        voice_states = getattr(channel, "voice_states", None)
+        if voice_states:
+            count = 0
+            for uid in voice_states.keys():
+                if uid == self.user.id:
+                    continue
+                m = guild.get_member(uid)
+                if m is not None and m.bot:
+                    continue
+                count += 1
+            return count
+        return len([m for m in channel.members if not m.bot and m.id != self.user.id])
+
+    async def _auto_leave_after_delay(self, guild: discord.Guild, delay: float = 10.0):
+        try:
+            print(f"[자동 퇴장 타이머] {guild.name} 채널이 비어서 {int(delay)}초 후 나갑니다.")
+            await asyncio.sleep(delay)
+            vc = guild.voice_client
+            if not vc or not vc.is_connected():
+                return
+            if self._count_humans_in_vc(guild, vc) > 0:
+                print(f"[자동 퇴장 취소] {guild.name} 채널에 사람이 다시 들어왔습니다.")
+                return
+            player = self.get_player(guild.id)
+            await player.stop_and_clear()
+            await vc.disconnect()
+            print(f"[자동 퇴장] {guild.name} 음성 채널에서 나갔습니다.")
+        except asyncio.CancelledError:
+            pass
+        finally:
+            self.leave_tasks.pop(guild.id, None)
+
+    async def on_voice_state_update(
+        self,
+        member: discord.Member,
+        before: discord.VoiceState,
+        after: discord.VoiceState,
+    ):
+        guild = member.guild
+        # 봇 자체가 연결 끊기거나 추방됐을 때 재생 중 카드 삭제 + 정리
+        if member.id == self.user.id and before.channel is not None and after.channel is None:
+            task = self.leave_tasks.pop(guild.id, None)
+            if task:
+                task.cancel()
+            player = self.get_player(guild.id)
+            await player.stop_and_clear()
+            return
+
+        vc = guild.voice_client
+        if not vc or not vc.is_connected():
+            task = self.leave_tasks.pop(guild.id, None)
+            if task:
+                task.cancel()
+            player = self.get_player(guild.id)
+            await player.delete_now_playing_message()
+            return
+
+        if self._count_humans_in_vc(guild, vc) > 0:
+            task = self.leave_tasks.pop(guild.id, None)
+            if task:
+                task.cancel()
+        elif guild.id not in self.leave_tasks:
+            self.leave_tasks[guild.id] = asyncio.create_task(
+                self._auto_leave_after_delay(guild, 10.0)
+            )
+
+
+bot = MusicBot()
+
+
+async def ensure_voice_user(interaction: discord.Interaction) -> Optional[discord.VoiceClient]:
+    if not interaction.user.voice or not interaction.user.voice.channel:
+        await interaction.followup.send("먼저 음성 채널에 들어가 있어 줘!", ephemeral=True)
+        return None
+    target_channel = interaction.user.voice.channel
+    vc = interaction.guild.voice_client
+    if vc and vc.is_connected():
+        if vc.channel.id != target_channel.id:
+            await vc.move_to(target_channel)
+        return vc
+    return await target_channel.connect()
+
+
+async def enqueue_and_play(interaction: discord.Interaction, url: str):
+    vc = await ensure_voice_user(interaction)
+    if not vc:
+        return
+
+    player = bot.get_player(interaction.guild_id)
+    player.text_channel_id = interaction.channel_id
+
+    if is_playlist_url(url):
+        try:
+            pl_title, tracks = await asyncio.to_thread(
+                fetch_playlist_tracks_sync, url, interaction.user.display_name, MAX_PLAYLIST_ITEMS
+            )
+        except Exception as exc:
+            print(f"[재생목록 오류] {exc}")
+            await interaction.followup.send(f"재생목록을 못 불러왔어: `{exc}`", ephemeral=True)
+            return
+        if not tracks:
+            await interaction.followup.send("재생목록이 비어 있어!", ephemeral=True)
+            return
+        for t in tracks:
+            player.queue.append(t)
+        embed = discord.Embed(
+            title=f"재생목록 추가: {truncate(pl_title, 60)}",
+            url=url,
+            description=f"`{len(tracks)}곡`을 대기열에 넣었어! (요청 `{interaction.user.display_name}`)",
+            color=discord.Color.from_rgb(88, 101, 242),
+        )
+        await interaction.channel.send(embed=embed)
+        if not (vc.is_playing() or vc.is_paused()):
+            await player.play_next()
+        return
+
+    try:
+        track = await asyncio.to_thread(download_track_sync, url, interaction.user.display_name)
+    except Exception as exc:
+        err_msg = clean_error(exc)
+        print(f"[다운로드 오류] {err_msg}")
+        await interaction.followup.send(
+            f"이 유튜브 영상은 제한(`403`/포맷/DRM)으로 못 불러왔어! 목록에서 **다른 영상**을 고르거나 **`SoundCloud`**에서 찾아 줘!\n`{truncate(err_msg, 120)}`",
+            ephemeral=True,
+        )
+        return
+
+    player.queue.append(track)
+
+    if vc.is_playing() or vc.is_paused():
+        embed = discord.Embed(
+            title=track.title,
+            url=track.webpage_url,
+            description=(
+                f"`{format_duration(track.duration)}` · {track.source_name} · 요청 `{track.requester}`"
+            ),
+            color=discord.Color.from_rgb(88, 101, 242),
+        )
+        embed.set_author(name="대기열에 추가됨")
+        if track.uploader:
+            embed.set_footer(text=track.uploader)
+        if track.thumbnail:
+            embed.set_thumbnail(url=track.thumbnail)
+        await interaction.channel.send(embed=embed)
+    else:
+        await player.play_next()
+
+
+async def delete_ephemeral_safely(interaction: discord.Interaction, delay: float = 0.0):
+    if delay > 0:
+        await asyncio.sleep(delay)
+    try:
+        await interaction.delete_original_response()
+    except Exception:
+        pass
+
+
+class ResearchModal(discord.ui.Modal, title="노래 검색"):
+    query_input = discord.ui.TextInput(
+        label="음악의 제목이나 링크를 입력하세요",
+        placeholder="잔나비 - 주저하는 연인들을 위해",
+        required=True,
+        max_length=200,
+    )
+
+    def __init__(self, source: str = "youtube"):
+        super().__init__()
+        self.source = source
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        query = self.query_input.value.strip()
+        if query.startswith("http://") or query.startswith("https://"):
+            await enqueue_and_play(interaction, query)
+            await delete_ephemeral_safely(interaction)
+            return
+
+        source_name = "SoundCloud" if self.source == "soundcloud" else "YouTube"
+        try:
+            candidates = await asyncio.to_thread(search_tracks_sync, query, 10, self.source)
+        except Exception as exc:
+            await interaction.edit_original_response(content=f"검색 실패: `{exc}`", embed=None, view=None)
+            return
+
+        if not candidates:
+            await interaction.edit_original_response(content="검색 결과가 없어!", embed=None, view=None)
+            return
+
+        embed = build_search_embed(query, source_name, candidates)
+        view = TrackSearchView(interaction.user.id, query, self.source, candidates)
+        await interaction.edit_original_response(content=None, embed=embed, view=view)
+
+
+class TrackSelect(discord.ui.Select):
+    def __init__(self, candidates: list[SearchCandidate]):
+        options = []
+        for idx, c in enumerate(candidates):
+            desc = f"{format_duration(c.duration)}"
+            if c.uploader:
+                desc += f" · {truncate(c.uploader, 50)}"
+            options.append(
+                discord.SelectOption(
+                    label=truncate(f"{idx + 1}. {c.title}", 95),
+                    description=truncate(desc, 95),
+                    value=str(idx),
+                )
+            )
+        super().__init__(
+            placeholder="재생할 곡 고르기",
+            min_values=1,
+            max_values=1,
+            options=options,
+            row=0,
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        view: TrackSearchView = self.view
+        idx = int(self.values[0])
+        chosen = view.candidates[idx]
+        view.stop()
+        await interaction.response.edit_message(
+            content=f"`{chosen.title}` 불러오는 중...",
+            embed=None,
+            view=None,
+        )
+        await enqueue_and_play(interaction, chosen.webpage_url)
+        await delete_ephemeral_safely(interaction)
+
+
+class OtherSearchSelect(discord.ui.Select):
+    def __init__(self):
+        options = [
+            discord.SelectOption(label="다른 검색어로 YouTube에서 찾기", value="modal_youtube"),
+            discord.SelectOption(label="다른 검색어로 SoundCloud에서 찾기", value="modal_soundcloud"),
+            discord.SelectOption(label="취소", value="cancel"),
+        ]
+        super().__init__(
+            placeholder="다른 검색어 · 다른 곳에서 찾기",
+            min_values=1,
+            max_values=1,
+            options=options,
+            row=1,
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        choice = self.values[0]
+        if choice == "cancel":
+            self.view.stop()
+            await interaction.response.edit_message(content="취소했어.", embed=None, view=None)
+            await delete_ephemeral_safely(interaction, delay=1.0)
+        elif choice == "modal_youtube":
+            await interaction.response.send_modal(ResearchModal(source="youtube"))
+        elif choice == "modal_soundcloud":
+            await interaction.response.send_modal(ResearchModal(source="soundcloud"))
+
+
+class TrackSearchView(discord.ui.View):
+    def __init__(self, requester_id: int, query: str, source: str, candidates: list[SearchCandidate], timeout: float = 120.0):
+        super().__init__(timeout=timeout)
+        self.requester_id = requester_id
+        self.query = query
+        self.source = source
+        self.candidates = candidates
+        self.add_item(TrackSelect(candidates))
+        self.add_item(OtherSearchSelect())
+
+
+@bot.tree.command(name="재생", description="제목 검색, 곡 링크, 재생목록 링크로 노래를 재생해요")
+@app_commands.describe(검색어="노래 제목 또는 링크")
+async def play(interaction: discord.Interaction, 검색어: str):
+    await interaction.response.defer(ephemeral=True)
+    if not shutil.which("ffmpeg"):
+        await interaction.followup.send("PC에 `ffmpeg`가 안 보여! cmd 열고 `winget install Gyan.FFmpeg` 깔아 줘.", ephemeral=True)
+        return
+
+    query = 검색어.strip()
+    if query.startswith("http://") or query.startswith("https://"):
+        await enqueue_and_play(interaction, query)
+        await delete_ephemeral_safely(interaction)
+        return
+
+    if not interaction.user.voice or not interaction.user.voice.channel:
+        await interaction.followup.send("먼저 음성 채널에 들어가 있어 줘!", ephemeral=True)
+        return
+
+    try:
+        candidates = await asyncio.to_thread(search_tracks_sync, query, 10, "youtube")
+    except Exception as exc:
+        print(f"[검색 오류] {exc}")
+        await interaction.followup.send(f"검색 실패: `{exc}`", ephemeral=True)
+        return
+
+    if not candidates:
+        await interaction.followup.send("검색 결과가 없어!", ephemeral=True)
+        return
+
+    embed = build_search_embed(query, "YouTube", candidates)
+    view = TrackSearchView(interaction.user.id, query, "youtube", candidates)
+    await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+
+
+@bot.tree.command(name="볼륨", description="봇 볼륨을 0~200% 사이로 조절해요")
+@app_commands.describe(크기="볼륨 퍼센트 (기본 100)")
+async def volume_cmd(interaction: discord.Interaction, 크기: app_commands.Range[int, 0, 200]):
+    player = bot.get_player(interaction.guild_id)
+    player.set_volume(크기)
+    await interaction.response.send_message(f"🔊 볼륨 **`{player.volume_pct}%`**로 맞췄어!", ephemeral=True)
+
+
+@bot.tree.command(name="씽모드", description="AI 보컬 분리 / 유튜브 MR 노래방 모드를 켜거나 꺼요")
+async def sing_mode_cmd(interaction: discord.Interaction):
+    player = bot.get_player(interaction.guild_id)
+    if not player.current:
+        await interaction.response.send_message("지금 재생 중인 곡이 없어!", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    if player.sing_mode:
+        player.sing_mode = False
+        await player.restart_current_at(player.get_position())
+        await interaction.followup.send("🎤 씽 모드 **OFF (원곡 복구!)**", ephemeral=True)
+        return
+    try:
+        mode_label, _ = await player.enable_sing_mode_for_current(interaction)
+    except Exception as exc:
+        await interaction.followup.send(f"씽 모드 실패: `{clean_error(exc)}`", ephemeral=True)
+        return
+    if player.now_playing_message:
+        try:
+            await player.now_playing_message.edit(
+                embed=player.make_now_playing_embed(), view=PlayerControlsView(player)
+            )
+        except Exception:
+            pass
+    await interaction.edit_original_response(content=f"🎤 씽 모드 ON · **{mode_label}** 적용!")
+    await delete_ephemeral_safely(interaction, delay=2.5)
+
+
+@bot.tree.command(name="필터", description="오디오 이펙트를 적용해요 (기본 / 베이스 부스트 / 나이트코어 / 슬로우&리버브)")
+@app_commands.describe(효과="적용할 오디오 이펙트")
+@app_commands.choices(
+    효과=[
+        app_commands.Choice(name="기본 (끄기)", value="off"),
+        app_commands.Choice(name="베이스 부스트", value="bass"),
+        app_commands.Choice(name="나이트코어", value="nightcore"),
+        app_commands.Choice(name="슬로우&리버브", value="slowreverb"),
+    ]
+)
+async def filter_cmd(interaction: discord.Interaction, 효과: app_commands.Choice[str]):
+    player = bot.get_player(interaction.guild_id)
+    player.audio_filter = 효과.value
+    if player.current:
+        await interaction.response.defer(ephemeral=True)
+        await player.restart_current_at(player.get_position())
+        if player.now_playing_message:
+            try:
+                await player.now_playing_message.edit(
+                    embed=player.make_now_playing_embed(), view=PlayerControlsView(player)
+                )
+            except Exception:
+                pass
+        await interaction.edit_original_response(content=f"🎧 오디오 필터: **`{AUDIO_FILTER_LABELS[player.audio_filter]}`** 적용!")
+        await delete_ephemeral_safely(interaction, delay=2.0)
+    else:
+        await interaction.response.send_message(f"🎧 오디오 필터: **`{AUDIO_FILTER_LABELS[player.audio_filter]}`** 설정!", ephemeral=True)
+
+
+@bot.tree.command(name="자동재생", description="대기열이 끝나면 비슷한 곡을 자동으로 이어 재생해요")
+async def autoplay_cmd(interaction: discord.Interaction):
+    player = bot.get_player(interaction.guild_id)
+    player.autoplay = not player.autoplay
+    state_txt = "ON (대기열 끝나면 비슷한 곡 이어 틀기!)" if player.autoplay else "OFF"
+    if player.now_playing_message:
+        try:
+            await player.now_playing_message.edit(
+                embed=player.make_now_playing_embed(), view=PlayerControlsView(player)
+            )
+        except Exception:
+            pass
+    await interaction.response.send_message(f"📻 자동재생 **{state_txt}**", ephemeral=True)
+
+
+@bot.tree.command(name="반복", description="반복 모드를 바꿔요 (끄기 / 한 곡 / 전체)")
+@app_commands.describe(모드="반복 방식 선택")
+@app_commands.choices(
+    모드=[
+        app_commands.Choice(name="끄기", value="off"),
+        app_commands.Choice(name="한 곡 반복", value="one"),
+        app_commands.Choice(name="전체 반복", value="all"),
+    ]
+)
+async def loop_cmd(interaction: discord.Interaction, 모드: app_commands.Choice[str]):
+    player = bot.get_player(interaction.guild_id)
+    player.loop_mode = 모드.value
+    await interaction.response.send_message(f"🔁 반복 모드: **`{LOOP_LABELS[player.loop_mode]}`**", ephemeral=True)
+
+
+@bot.tree.command(name="셔플", description="대기열 순서를 랜덤으로 섞어요")
+async def shuffle_cmd(interaction: discord.Interaction):
+    player = bot.get_player(interaction.guild_id)
+    if len(player.queue) < 2:
+        await interaction.response.send_message("섞을 곡이 2곡 이상 있어야 해!", ephemeral=True)
+        return
+    items = list(player.queue)
+    random.shuffle(items)
+    player.queue = deque(items)
+    await interaction.response.send_message(f"🔀 대기열 **`{len(items)}곡`** 섞었어!", ephemeral=True)
+
+
+@bot.tree.command(name="이동", description="원하는 시간으로 이동해요 (예: 1:30 또는 90)")
+@app_commands.describe(시간="이동할 위치 (예: 1:30, 0:45, 90)")
+async def seek_cmd(interaction: discord.Interaction, 시간: str):
+    player = bot.get_player(interaction.guild_id)
+    if not player.current:
+        await interaction.response.send_message("지금 재생 중인 곡이 없어!", ephemeral=True)
+        return
+    sec = parse_timestamp(시간)
+    if sec is None:
+        await interaction.response.send_message("시간 형식이 이상해! 예: `1:30` 또는 `90`", ephemeral=True)
+        return
+    if player.current.duration and sec >= player.current.duration:
+        await interaction.response.send_message(
+            f"곡 길이(`{format_duration(player.current.duration)}`)보다 짧게 입력해 줘!", ephemeral=True
+        )
+        return
+    await interaction.response.defer(ephemeral=True)
+    await player.restart_current_at(sec)
+    await interaction.followup.send(f"⏩ **`{format_duration(sec)}`**로 이동했어!", ephemeral=True)
+
+
+@bot.tree.command(name="삭제", description="대기열에서 특정 번호의 곡을 빼요")
+@app_commands.describe(번호="대기열 번호 (1부터 시작)")
+async def remove_cmd(interaction: discord.Interaction, 번호: app_commands.Range[int, 1, 100]):
+    player = bot.get_player(interaction.guild_id)
+    items = list(player.queue)
+    if 번호 > len(items):
+        await interaction.response.send_message(f"대기열에 `{번호}`번 곡이 없어!", ephemeral=True)
+        return
+    removed = items.pop(번호 - 1)
+    safe_remove(removed.local_path)
+    player.queue = deque(items)
+    await interaction.response.send_message(f"🗑️ `{번호}번` **{removed.title}** 뺐어!", ephemeral=True)
+
+
+@bot.tree.command(name="스킵", description="현재 재생 중인 곡을 넘겨요")
+async def skip(interaction: discord.Interaction):
+    vc = interaction.guild.voice_client
+    player = bot.get_player(interaction.guild_id)
+    if not vc or not (vc.is_playing() or vc.is_paused()):
+        await interaction.response.send_message("지금 재생 중인 곡이 없어!", ephemeral=True)
+        return
+    player.skip_once = True
+    vc.stop()
+    await interaction.response.send_message("⏭️ 다음 곡으로 넘겼어!", ephemeral=True)
+
+
+@bot.tree.command(name="일시정지", description="재생을 잠시 멈춰요")
+async def pause(interaction: discord.Interaction):
+    vc = interaction.guild.voice_client
+    player = bot.get_player(interaction.guild_id)
+    if not vc or not vc.is_playing():
+        await interaction.response.send_message("지금 멈출 곡이 없어!", ephemeral=True)
+        return
+    vc.pause()
+    player.mark_paused()
+    await interaction.response.send_message("⏸️ 일시정지!", ephemeral=True)
+
+
+@bot.tree.command(name="계속", description="멈춘 곡을 다시 재생해요")
+async def resume(interaction: discord.Interaction):
+    vc = interaction.guild.voice_client
+    player = bot.get_player(interaction.guild_id)
+    if not vc or not vc.is_paused():
+        await interaction.response.send_message("멈춰 있는 곡이 없어!", ephemeral=True)
+        return
+    vc.resume()
+    player.mark_resumed()
+    await interaction.response.send_message("▶️ 다시 재생!", ephemeral=True)
+
+
+@bot.tree.command(name="대기열", description="현재 곡과 대기 중인 곡 목록을 보여줘요")
+async def queue_cmd(interaction: discord.Interaction):
+    player = bot.get_player(interaction.guild_id)
+    embed = player.make_queue_embed()
+    if not embed:
+        await interaction.response.send_message("대기열이 비어 있어!", ephemeral=True)
+        return
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="정지", description="재생을 멈추고 대기열을 비워요")
+async def stop(interaction: discord.Interaction):
+    player = bot.get_player(interaction.guild_id)
+    await player.stop_and_clear()
+    await interaction.response.send_message("⏹️ 정지하고 대기열 비웠어!", ephemeral=True)
+
+
+@bot.tree.command(name="나가기", description="음성 채널에서 나가요")
+async def leave(interaction: discord.Interaction):
+    vc = interaction.guild.voice_client
+    player = bot.get_player(interaction.guild_id)
+    await player.stop_and_clear()
+    if vc and vc.is_connected():
+        await vc.disconnect()
+        await interaction.response.send_message("👋 음성 채널에서 나갔어!", ephemeral=True)
+    else:
+        await interaction.response.send_message("이미 밖에 있어!", ephemeral=True)
+
+
+def _start_cloud_health_server():
+    port_str = os.getenv("PORT", "").strip()
+    if not port_str:
+        return
+    try:
+        port = int(port_str)
+    except ValueError:
+        return
+    import http.server
+    import threading
+
+    class _HealthHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, format, *args):
+            return
+
+    def _serve():
+        try:
+            server = http.server.HTTPServer(("0.0.0.0", port), _HealthHandler)
+            print(f"[클라우드 헬스체크] 포트 {port} 대기 중")
+            server.serve_forever()
+        except Exception as exc:
+            print(f"[클라우드 헬스체크 오류] {exc}")
+
+    t = threading.Thread(target=_serve, daemon=True)
+    t.start()
+
+
+if __name__ == "__main__":
+    _start_cloud_health_server()
+    bot.run(TOKEN)

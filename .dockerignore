@@ -1,0 +1,12 @@
+.env
+.env.*
+!.env.example
+*.log
+__pycache__/
+*.pyc
+.git/
+.gitignore
+*.bat
+*.vbs
+*.zip
+mz_music_bot_mr/
