@@ -489,6 +489,7 @@ AUDIO_FILTER_LABELS = {
     "bass": "베이스 부스트",
     "nightcore": "나이트코어",
     "slowreverb": "슬로우&리버브",
+    "8d": "8D 입체 음향",
 }
 
 AUDIO_FILTER_CHAINS = {
@@ -496,7 +497,79 @@ AUDIO_FILTER_CHAINS = {
     "bass": "aresample=48000,bass=g=15:f=90:w=0.6,volume=0.8",
     "nightcore": "aresample=48000,asetrate=48000*1.25,aresample=48000,atempo=1.0",
     "slowreverb": "aresample=48000,asetrate=48000*0.84,aresample=48000,aecho=0.8:0.88:60|90:0.45|0.3",
+    "8d": "aresample=48000,apulsator=hz=0.125:amount=1:offset_l=0:offset_r=0.5",
 }
+
+
+STATS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stats.json")
+
+
+def _load_stats() -> dict:
+    import json
+    if not os.path.exists(STATS_FILE):
+        return {}
+    try:
+        with open(STATS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_stats(data: dict) -> None:
+    import json
+    try:
+        tmp = STATS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, STATS_FILE)
+    except Exception as exc:
+        print(f"[차트 저장 오류] {exc}")
+
+
+def record_track_play(guild_id: int, track: Track) -> None:
+    data = _load_stats()
+    gk = str(guild_id)
+    g = data.setdefault(gk, {"tracks": {}, "djs": {}, "urls": {}})
+    title = (track.title or "").strip()
+    req = (track.requester or "").strip()
+    if title:
+        g["tracks"][title] = int(g["tracks"].get(title, 0)) + 1
+        if track.webpage_url:
+            g["urls"][title] = track.webpage_url
+    if req:
+        g["djs"][req] = int(g["djs"].get(req, 0)) + 1
+    _save_stats(data)
+
+
+QUIZ_SONG_POOL = [
+    ("잔나비 주저하는 연인들을 위해", "주저하는 연인들을 위해", ["주저하는 연인들을 위해", "주저하는연인들을위해", "주저하는 연인"]),
+    ("잔나비 초록을거머쥔우리는", "초록을거머쥔우리는", ["초록을거머쥔우리는", "초록을 거머쥔 우리는", "초록을"]),
+    ("잔나비 뜨거운 여름밤은 가고 남은 건 볼품없지만", "뜨거운 여름밤은 가고 남은 건 볼품없지만", ["뜨거운 여름밤", "뜨여남볼", "볼품없지만"]),
+    ("wave to earth seasons", "seasons", ["seasons", "시즌즈", "시즌스"]),
+    ("wave to earth love.", "love.", ["love", "사랑으로", "사랑으로도", "러브"]),
+    ("NewJeans Hype Boy", "Hype Boy", ["hype boy", "hypeboy", "하입보이"]),
+    ("NewJeans Ditto", "Ditto", ["ditto", "디토"]),
+    ("DAY6 예뻤어", "예뻤어", ["예뻤어", "이뻤어", "you were beautiful"]),
+    ("DAY6 한 페이지가 될 수 있게", "한 페이지가 될 수 있게", ["한 페이지", "한페이지", "time of our life"]),
+    ("아이유 밤편지", "밤편지", ["밤편지", "through the night"]),
+    ("아이유 좋은 날", "좋은 날", ["좋은날", "좋은 날", "good day"]),
+    ("BTS Dynamite", "Dynamite", ["dynamite", "다이너마이트"]),
+    ("BTS 봄날", "봄날", ["봄날", "spring day"]),
+    ("Bruno Mars Uptown Funk", "Uptown Funk", ["uptown funk", "업타운펑크", "업타운 펑크"]),
+    ("Bruno Mars 24K Magic", "24K Magic", ["24k magic", "24k"]),
+    ("AKMU 200%", "200%", ["200%", "200프로", "이백프로"]),
+    ("QWER 고민중독", "고민중독", ["고민중독", "tbd"]),
+    ("이무진 신호등", "신호등", ["신호등", "traffic light"]),
+    ("성시경 희재", "희재", ["희재"]),
+    ("윤하 사건의 지평선", "사건의 지평선", ["사건의 지평선", "사건의지평선"]),
+]
+
+ACTIVE_QUIZZES: dict[int, dict] = {}
+
+
+def _norm_quiz(text: str) -> str:
+    return re.sub(r"[^0-9a-z가-힣]", "", (text or "").lower())
 
 
 def make_progress_bar(pos: int, total: Optional[int], length: int = 12) -> str:
@@ -1494,6 +1567,10 @@ class GuildPlayer:
                 return
 
             print(f"[재생 시작] {track.title}")
+            try:
+                record_track_play(self.guild_id, track)
+            except Exception as exc:
+                print(f"[차트 기록 오류] {exc}")
             channel = self.bot.get_channel(self.text_channel_id) if self.text_channel_id else None
             if channel:
                 old_msg = self.now_playing_message
@@ -2035,7 +2112,7 @@ async def sing_mode_cmd(interaction: discord.Interaction):
     await delete_ephemeral_safely(interaction, delay=2.5)
 
 
-@bot.tree.command(name="필터", description="오디오 이펙트를 적용해요 (기본 / 베이스 부스트 / 나이트코어 / 슬로우&리버브)")
+@bot.tree.command(name="필터", description="오디오 이펙트를 적용해요 (기본 / 베이스 / 나이트코어 / 슬로우&리버브 / 8D)")
 @app_commands.describe(효과="적용할 오디오 이펙트")
 @app_commands.choices(
     효과=[
@@ -2043,6 +2120,7 @@ async def sing_mode_cmd(interaction: discord.Interaction):
         app_commands.Choice(name="베이스 부스트", value="bass"),
         app_commands.Choice(name="나이트코어", value="nightcore"),
         app_commands.Choice(name="슬로우&리버브", value="slowreverb"),
+        app_commands.Choice(name="8D 입체 음향", value="8d"),
     ]
 )
 async def filter_cmd(interaction: discord.Interaction, 효과: app_commands.Choice[str]):
@@ -2202,6 +2280,198 @@ async def lyrics_cmd(interaction: discord.Interaction):
         track.lyrics_fetched = True
     embed = build_lyrics_embed(track, player.get_position())
     await interaction.followup.send(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="차트", description="이 서버에서 많이 들은 노래 TOP 10과 1위 DJ를 보여줘요")
+async def chart_cmd(interaction: discord.Interaction):
+    data = _load_stats().get(str(interaction.guild_id), {})
+    tracks = data.get("tracks") or {}
+    djs = data.get("djs") or {}
+    urls = data.get("urls") or {}
+    if not tracks:
+        await interaction.response.send_message("아직 기록된 재생 기록이 없어! 노래 몇 곡 틀고 다시 봐 줘 🎵", ephemeral=True)
+        return
+
+    medals = ["🥇", "🥈", "🥉"]
+    top_tracks = sorted(tracks.items(), key=lambda x: x[1], reverse=True)[:10]
+    t_lines = []
+    for idx, (title, cnt) in enumerate(top_tracks, start=1):
+        prefix = medals[idx - 1] if idx <= 3 else f"`{idx}.`"
+        safe_title = truncate(title.replace("[", "［").replace("]", "］").replace("*", ""), 40)
+        url = urls.get(title)
+        label = f"[{safe_title}]({url})" if url else safe_title
+        t_lines.append(f"{prefix} {label} — **{cnt}회**")
+
+    top_djs = sorted(djs.items(), key=lambda x: x[1], reverse=True)[:5]
+    d_lines = []
+    for idx, (name, cnt) in enumerate(top_djs, start=1):
+        prefix = medals[idx - 1] if idx <= 3 else f"`{idx}.`"
+        d_lines.append(f"{prefix} `{name}` — **{cnt}곡 신청**")
+
+    embed = discord.Embed(
+        title=f"🏆 {interaction.guild.name} 인기 차트",
+        color=discord.Color.from_rgb(255, 200, 60),
+    )
+    embed.add_field(name="🎵 많이 들은 노래 TOP 10", value="\n".join(t_lines), inline=False)
+    if d_lines:
+        embed.add_field(name="🎧 이 서버 1위 DJ", value="\n".join(d_lines), inline=False)
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.event
+async def on_message(message: discord.Message):
+    if message.author.bot or not message.guild:
+        return
+    quiz = ACTIVE_QUIZZES.get(message.guild.id)
+    if not quiz or quiz.get("channel_id") != message.channel.id or quiz.get("answered"):
+        return
+    guess = _norm_quiz(message.content)
+    if len(guess) < 2:
+        return
+    aliases = quiz.get("aliases") or []
+    if any(guess == _norm_quiz(a) or (len(_norm_quiz(a)) >= 2 and _norm_quiz(a) in guess) for a in aliases):
+        quiz["answered"] = True
+        quiz["winner"] = message.author
+        scores = quiz["scores"]
+        uid = message.author.id
+        scores[uid] = scores.get(uid, 0) + 1
+        quiz["answer_event"].set()
+        try:
+            await message.add_reaction("🎉")
+        except Exception:
+            pass
+
+
+def _build_quiz_pool(guild_id: int) -> list[tuple[str, str, list[str]]]:
+    pool = list(QUIZ_SONG_POOL)
+    data = _load_stats().get(str(guild_id), {})
+    tracks = data.get("tracks") or {}
+    for title in list(tracks.keys())[:15]:
+        cleaned = _clean_search_query(title)
+        if len(cleaned) >= 2:
+            short = re.split(r"[-–—]", cleaned)[-1].strip() or cleaned
+            pool.append((cleaned, cleaned, [cleaned, short]))
+    return pool
+
+
+def _format_scoreboard(guild: discord.Guild, scores: dict[int, int]) -> discord.Embed:
+    embed = discord.Embed(
+        title="🎮 노래 맞추기 최종 점수판",
+        color=discord.Color.from_rgb(88, 101, 242),
+    )
+    if not scores:
+        embed.description = "아무도 못 맞췄어… 다음 판엔 꼭 맞춰 봐! 😅"
+        return embed
+    medals = ["🥇", "🥈", "🥉"]
+    lines = []
+    for idx, (uid, pts) in enumerate(sorted(scores.items(), key=lambda x: x[1], reverse=True), start=1):
+        prefix = medals[idx - 1] if idx <= 3 else f"`{idx}.`"
+        member = guild.get_member(uid)
+        name = member.display_name if member else f"<@{uid}>"
+        lines.append(f"{prefix} **{name}** — `{pts}점`")
+    embed.description = "\n".join(lines)
+    return embed
+
+
+@bot.tree.command(name="퀴즈", description="전주 5초를 듣고 노래 제목을 맞추는 게임이에요!")
+@app_commands.describe(라운드="진행할 문제 수 (기본 5라운드, 최대 10)")
+async def quiz_cmd(interaction: discord.Interaction, 라운드: int = 5):
+    import random
+    if interaction.guild_id in ACTIVE_QUIZZES:
+        await interaction.response.send_message("이미 퀴즈가 진행 중이야! 끝내려면 `/퀴즈종료`", ephemeral=True)
+        return
+    await interaction.response.defer()
+    vc = await ensure_voice_user(interaction)
+    if not vc:
+        return
+    rounds = max(1, min(10, 라운드))
+    await interaction.followup.send(
+        f"🎮 **전주 5초 노래 맞추기 시작!** (총 **{rounds}라운드**)\n채팅창에 **노래 제목**을 제일 먼저 치는 사람이 **+1점**!"
+    )
+
+    player = bot.get_player(interaction.guild_id)
+    if player.current:
+        await player.stop_and_clear()
+
+    pool = _build_quiz_pool(interaction.guild_id)
+    random.shuffle(pool)
+    selected = pool[:rounds]
+    quiz_state = {
+        "channel_id": interaction.channel_id,
+        "stop": False,
+        "answered": True,
+        "aliases": [],
+        "winner": None,
+        "scores": {},
+        "answer_event": asyncio.Event(),
+    }
+    ACTIVE_QUIZZES[interaction.guild_id] = quiz_state
+    channel = interaction.channel
+
+    try:
+        for r_idx, (query, display_answer, aliases) in enumerate(selected, start=1):
+            if quiz_state["stop"]:
+                break
+            vc = interaction.guild.voice_client
+            if not vc or not vc.is_connected():
+                break
+            try:
+                cands = await asyncio.to_thread(search_tracks_sync, query, 3, "youtube")
+                if not cands:
+                    continue
+                dl = await asyncio.to_thread(download_track_sync, cands[0].webpage_url, "Quiz", query, True)
+            except Exception as exc:
+                print(f"[퀴즈 곡 로드 실패] {query}: {exc}")
+                continue
+
+            quiz_state["answered"] = False
+            quiz_state["aliases"] = aliases
+            quiz_state["winner"] = None
+            quiz_state["answer_event"] = asyncio.Event()
+
+            try:
+                if vc.is_playing() or vc.is_paused():
+                    vc.stop()
+                audio = discord.FFmpegPCMAudio(dl.local_path, before_options="-nostdin -threads 2", options="-vn -t 5 -ar 48000 -ac 2")
+                vc.play(discord.PCMVolumeTransformer(audio, volume=0.7))
+            except Exception as exc:
+                safe_remove(dl.local_path)
+                print(f"[퀴즈 재생 실패] {exc}")
+                continue
+
+            await channel.send(f"**[라운드 {r_idx}/{len(selected)}]** 🎵 전주 5초 나갑니다! 제목은? *(20초)*")
+            try:
+                await asyncio.wait_for(quiz_state["answer_event"].wait(), timeout=20.0)
+            except asyncio.TimeoutError:
+                pass
+            quiz_state["answered"] = True
+            if vc.is_playing():
+                vc.stop()
+            safe_remove(dl.local_path)
+
+            if quiz_state["stop"]:
+                break
+            winner = quiz_state["winner"]
+            if winner:
+                await channel.send(f"🎉 {winner.mention} 정답! (**+1점**) — **`{display_answer}`**")
+            else:
+                await channel.send(f"⏰ 시간 끝! 정답은 **`{display_answer}`**")
+            await asyncio.sleep(2.0)
+
+        await channel.send(embed=_format_scoreboard(interaction.guild, quiz_state["scores"]))
+    finally:
+        ACTIVE_QUIZZES.pop(interaction.guild_id, None)
+
+
+@bot.tree.command(name="퀴즈종료", description="진행 중인 노래 맞추기 퀴즈를 끝내고 점수판을 보여줘요")
+async def quiz_stop_cmd(interaction: discord.Interaction):
+    quiz = ACTIVE_QUIZZES.get(interaction.guild_id)
+    if not quiz:
+        await interaction.response.send_message("지금 진행 중인 퀴즈가 없어!", ephemeral=True)
+        return
+    quiz["stop"] = True
+    quiz["answer_event"].set()
+    await interaction.response.send_message("🛑 퀴즈를 종료하고 점수판을 정리할게!", ephemeral=True)
 
 
 @bot.tree.command(name="정지", description="재생을 멈추고 대기열을 비워요")
