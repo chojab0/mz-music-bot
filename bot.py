@@ -771,7 +771,7 @@ class GuildPlayer:
         if self.sing_mode:
             mode_tag = (
                 "AI MR" if (track.mr_mode == "ai")
-                else ("YouTube MR" if track.mr_mode == "yt_mr" else "ON")
+                else ("MR" if track.mr_mode == "yt_mr" else "EQ")
             )
             badges.append(f"🎤 Sing ({mode_tag})")
         if self.queue:
@@ -931,7 +931,13 @@ class GuildPlayer:
                 else:
                     await notify_cb("`demucs` 미설치라 유튜브 MR/반주를 찾는 중이야... (`install_ai_mr.bat` 실행 시 AI 분리 ON!)")
 
-        # 3) Fallback: MR search (SoundCloud on cloud / YouTube on PC) -> if not found, warm 3-band EQ vocal cut!
+        # 2.5) On cloud (Render), go straight to instant realtime 3-band EQ vocal cut!
+        if os.getenv("RENDER") or os.getenv("PORT"):
+            track.mr_path = None
+            track.mr_mode = "eq"
+            return "실시간 보컬 컷 (EQ)"
+
+        # 3) Fallback on PC: YouTube MR / instrumental search -> if not found, warm EQ vocal cut!
         try:
             mr_file = await asyncio.to_thread(fetch_youtube_mr_sync, track)
             track.mr_path = mr_file
