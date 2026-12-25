@@ -443,7 +443,31 @@ def _download_single_url_sync(url: str, requester: str) -> Track:
     raise RuntimeError("오디오 다운로드 실패")
 
 
-def download_track_sync(url: str, requester: str, fallback_query: Optional[str] = None) -> Track:
+class DRMBlockedError(RuntimeError):
+    """유튜브 영상이 DRM/제한으로 막혔을 때 — 사용자에게 어떻게 할지 물어보기 위해 올린다."""
+
+    def __init__(self, message: str, query: str, orig_url: str):
+        super().__init__(message)
+        self.query = query
+        self.orig_url = orig_url
+
+
+def _video_id(url: str) -> str:
+    m = re.search(r"(?:v=|youtu\.be/|shorts/)([\w-]{11})", url or "")
+    return m.group(1) if m else (url or "").strip()
+
+
+def _clean_search_query(search_q: str) -> str:
+    clean_q = re.split(r"[|｜]", search_q)[0]
+    clean_q = re.sub(r"[\(\[\{（［].*?[\)\]\}）］]", " ", clean_q)
+    clean_q = re.sub(r"\b\d{6}\b", " ", clean_q)
+    clean_q = re.sub(r"(가사|lyrics?|official|audio|m/v|mv|live|라이브|직캠|1시간)", " ", clean_q, flags=re.I)
+    return re.sub(r"\s+", " ", clean_q).strip() or search_q
+
+
+def download_track_sync(
+    url: str, requester: str, fallback_query: Optional[str] = None, auto_fallback: bool = True
+) -> Track:
     try:
         return _download_single_url_sync(url, requester)
     except Exception as exc:
@@ -466,19 +490,15 @@ def download_track_sync(url: str, requester: str, fallback_query: Optional[str] 
         if not search_q:
             raise
 
-        clean_q = re.split(r"[|｜]", search_q)[0]
-        clean_q = re.sub(r"[\(\[\{（［].*?[\)\]\}）］]", " ", clean_q)
-        clean_q = re.sub(r"\b\d{6}\b", " ", clean_q)
-        clean_q = re.sub(r"(가사|lyrics?|official|audio|m/v|mv|live|라이브|직캠|1시간)", " ", clean_q, flags=re.I)
-        clean_q = re.sub(r"\s+", " ", clean_q).strip() or search_q
+        clean_q = _clean_search_query(search_q)
+
+        # 사용자에게 물어보는 경우엔 여기서 멈춘다 (바로 건너뛰지 않음)
+        if not auto_fallback:
+            raise DRMBlockedError(clean_error(exc), clean_q, url) from exc
 
         # 0) 로컬(집 IP)에선 같은 노래의 '다른 유튜브 영상'부터 시도 (DRM/제한 곡 회피)
         if not (os.getenv("RENDER") or os.getenv("PORT")):
-            def _vid(u: str) -> str:
-                m = re.search(r"(?:v=|youtu\.be/|shorts/)([\w-]{11})", u or "")
-                return m.group(1) if m else (u or "").strip()
-
-            orig_id = _vid(url)
+            orig_id = _video_id(url)
             try:
                 alt_cands = search_tracks_sync(clean_q, limit=6, source="youtube")
             except Exception:
@@ -487,7 +507,7 @@ def download_track_sync(url: str, requester: str, fallback_query: Optional[str] 
             for cand in alt_cands:
                 if tried_alt >= 4:
                     break
-                if _vid(cand.webpage_url) == orig_id:
+                if _video_id(cand.webpage_url) == orig_id:
                     continue
                 tried_alt += 1
                 try:
@@ -511,12 +531,12 @@ def download_track_sync(url: str, requester: str, fallback_query: Optional[str] 
         raise exc
 
 
-def ensure_track_downloaded_sync(track: Track) -> Track:
+def ensure_track_downloaded_sync(track: Track, auto_fallback: bool = True) -> Track:
     if track.local_path and (
         track.local_path.startswith(("http://", "https://")) or os.path.exists(track.local_path)
     ):
         return track
-    dl = download_track_sync(track.webpage_url, track.requester, fallback_query=track.title)
+    dl = download_track_sync(track.webpage_url, track.requester, fallback_query=track.title, auto_fallback=auto_fallback)
     track.local_path = dl.local_path
     track.title = dl.title or track.title
     track.duration = dl.duration or track.duration
@@ -1142,7 +1162,14 @@ class GuildPlayer:
             self.last_played_track = track
             self.recent_urls.append(track.webpage_url)
             try:
-                track = await asyncio.to_thread(ensure_track_downloaded_sync, track)
+                track = await asyncio.to_thread(ensure_track_downloaded_sync, track, False)
+            except DRMBlockedError as exc:
+                print(f"[DRM 제한 → 사용자에게 선택 요청] {track.title}: {exc}")
+                channel = self.bot.get_channel(self.text_channel_id) if self.text_channel_id else None
+                self.current = None
+                if channel:
+                    await offer_drm_fallback(channel, self, None, track.title, exc.query, track.webpage_url)
+                return
             except Exception as exc:
                 print(f"[다운로드 오류] {track.title}: {exc}")
                 channel = self.bot.get_channel(self.text_channel_id) if self.text_channel_id else None
@@ -1346,7 +1373,20 @@ async def enqueue_and_play(interaction: discord.Interaction, url: str, fallback_
         return
 
     try:
-        track = await asyncio.to_thread(download_track_sync, url, interaction.user.display_name, fallback_query)
+        track = await asyncio.to_thread(
+            download_track_sync, url, interaction.user.display_name, fallback_query, False
+        )
+    except DRMBlockedError as exc:
+        print(f"[DRM 제한 → 사용자에게 선택 요청] {fallback_query or exc.query}: {exc}")
+        await offer_drm_fallback(
+            interaction.channel,
+            player,
+            interaction.user.id,
+            fallback_query or exc.query,
+            exc.query,
+            url,
+        )
+        return
     except Exception as exc:
         err_msg = clean_error(exc)
         print(f"[다운로드 오류] {err_msg}")
@@ -1483,6 +1523,127 @@ class OtherSearchSelect(discord.ui.Select):
             await interaction.response.send_modal(ResearchModal(source="youtube"))
         elif choice == "modal_soundcloud":
             await interaction.response.send_modal(ResearchModal(source="soundcloud"))
+
+
+async def offer_drm_fallback(
+    channel,
+    player: "GuildPlayer",
+    requester_id: Optional[int],
+    title: str,
+    query: str,
+    orig_url: str,
+):
+    """DRM/제한 걸린 곡을 바로 건너뛰지 않고, 어떻게 할지 사용자에게 묻는다."""
+    orig_id = _video_id(orig_url)
+
+    def _search_yt():
+        cands = search_tracks_sync(query, limit=8, source="youtube")
+        return [c for c in cands if _video_id(c.webpage_url) != orig_id][:5]
+
+    def _search_sc():
+        return search_tracks_sync(query, limit=5, source="soundcloud")
+
+    try:
+        yt_cands = await asyncio.to_thread(_search_yt)
+    except Exception as exc:
+        print(f"[DRM 대체 검색 실패 - youtube] {clean_error(exc)[:80]}")
+        yt_cands = []
+    try:
+        sc_cands = await asyncio.to_thread(_search_sc)
+    except Exception as exc:
+        print(f"[DRM 대체 검색 실패 - soundcloud] {clean_error(exc)[:80]}")
+        sc_cands = []
+
+    embed = discord.Embed(
+        title="⛔ DRM 제한 걸린 곡이야",
+        description=(
+            f"`{truncate(title, 60)}`은(는) DRM/제한 때문에 바로 못 틀었어.\n"
+            "아래에서 **다른 영상/다른 곳**을 고르거나 **건너뛰기**를 눌러 줘."
+        ),
+        color=discord.Color.from_rgb(237, 66, 69),
+    )
+    view = DRMFallbackView(player, requester_id, title, query, yt_cands, sc_cands)
+    await channel.send(embed=embed, view=view)
+
+
+class DRMTrackSelect(discord.ui.Select):
+    def __init__(self, candidates: list[SearchCandidate], placeholder: str):
+        self.candidates = candidates
+        options = []
+        for idx, c in enumerate(candidates):
+            desc = format_duration(c.duration)
+            if c.uploader:
+                desc += f" · {truncate(c.uploader, 50)}"
+            options.append(
+                discord.SelectOption(
+                    label=truncate(f"{idx + 1}. {c.title}", 95),
+                    description=truncate(desc, 95),
+                    value=str(idx),
+                )
+            )
+        super().__init__(placeholder=placeholder, min_values=1, max_values=1, options=options)
+
+    async def callback(self, interaction: discord.Interaction):
+        view: "DRMFallbackView" = self.view
+        if view.requester_id is not None and interaction.user.id != view.requester_id:
+            await interaction.response.send_message("이 곡을 요청한 사람만 고를 수 있어!", ephemeral=True)
+            return
+        cand = self.candidates[int(self.values[0])]
+        await interaction.response.edit_message(
+            content=f"`{truncate(cand.title, 60)}` 불러오는 중...", embed=None, view=None
+        )
+        view.stop()
+        try:
+            track = await asyncio.to_thread(
+                download_track_sync, cand.webpage_url, interaction.user.display_name, cand.title, False
+            )
+        except Exception as exc:
+            await interaction.followup.send(
+                f"`{truncate(cand.title, 60)}`도 못 불러왔어: `{clean_error(exc)[:120]}`", ephemeral=True
+            )
+            asyncio.create_task(view.player.play_next())
+            return
+        view.player.queue.appendleft(track)
+        vc = view.player.get_vc()
+        if not (vc and (vc.is_playing() or vc.is_paused())):
+            asyncio.create_task(view.player.play_next())
+
+
+class DRMSkipButton(discord.ui.Button):
+    def __init__(self):
+        super().__init__(label="건너뛰기", style=discord.ButtonStyle.secondary, emoji="⏭️")
+
+    async def callback(self, interaction: discord.Interaction):
+        view: "DRMFallbackView" = self.view
+        if view.requester_id is not None and interaction.user.id != view.requester_id:
+            await interaction.response.send_message("이 곡을 요청한 사람만 정할 수 있어!", ephemeral=True)
+            return
+        await interaction.response.edit_message(content="⏭️ 건너뛰었어!", embed=None, view=None)
+        view.stop()
+        asyncio.create_task(view.player.play_next())
+
+
+class DRMFallbackView(discord.ui.View):
+    def __init__(
+        self,
+        player: "GuildPlayer",
+        requester_id: Optional[int],
+        title: str,
+        query: str,
+        yt_candidates: list[SearchCandidate],
+        sc_candidates: list[SearchCandidate],
+        timeout: float = 180.0,
+    ):
+        super().__init__(timeout=timeout)
+        self.player = player
+        self.requester_id = requester_id
+        self.title = title
+        self.query = query
+        if yt_candidates:
+            self.add_item(DRMTrackSelect(yt_candidates, "🔁 다른 유튜브 영상으로 고르기"))
+        if sc_candidates:
+            self.add_item(DRMTrackSelect(sc_candidates, "☁️ SoundCloud에서 고르기 (원곡이 아닐 수 있음)"))
+        self.add_item(DRMSkipButton())
 
 
 class TrackSearchView(discord.ui.View):
