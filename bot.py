@@ -1951,14 +1951,7 @@ class MusicBot(commands.Bot):
                 msg = await ch.fetch_message(int(info.get("message_id", 0)))
                 gid = int(info.get("guild_id", 0))
                 done_emoji = get_reaction_emoji(gid, "restart_done") or "✅"
-                old_emoji = get_reaction_emoji(gid, "restart")
                 await msg.edit(content=f"{done_emoji} **업데이트 및 재시작 완료!**")
-                if old_emoji and self.user:
-                    try:
-                        await msg.remove_reaction(old_emoji, self.user)
-                    except Exception:
-                        pass
-                await safe_add_reaction(msg, gid, "restart_done")
             except Exception as exc:
                 print(f"[재시작 완료 표시 오류] {exc}")
                 try:
@@ -2938,7 +2931,6 @@ async def restart_cmd(interaction: discord.Interaction):
     await interaction.response.send_message(f"{restart_emoji} **업데이트 및 재시작 중...** 잠시만 기다려 줘! (재생 중 카드는 먼저 정리할게)")
     try:
         msg = await interaction.original_response()
-        await safe_add_reaction(msg, interaction.guild_id, "restart")
         import json
         with open(RESTART_NOTICE_FILE, "w", encoding="utf-8") as f:
             json.dump({
