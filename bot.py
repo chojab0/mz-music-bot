@@ -1180,13 +1180,9 @@ class GuildPlayer:
             print(f"[백그라운드 가사 오류] {exc}")
 
     async def _progress_loop(self, gen: int):
-        last_lyric: Optional[str] = None
-        last_edit_ts: float = time.monotonic()
         try:
             while gen == self.play_gen:
-                pos = self.get_position()
-                wait_s = get_next_lyric_wait(self.current, pos, fallback=5.0)
-                await asyncio.sleep(wait_s)
+                await asyncio.sleep(1.5)
                 if gen != self.play_gen:
                     break
                 vc = self.get_vc()
@@ -1194,14 +1190,13 @@ class GuildPlayer:
                     break
                 if vc.is_paused():
                     continue
-                now = time.monotonic()
-                cur_lyric = get_current_lyric_line(self.current, self.get_position())
-                if cur_lyric == last_lyric and (now - last_edit_ts) < 4.5:
-                    continue
                 try:
                     await self.now_playing_message.edit(embed=self.make_now_playing_embed())
-                    last_lyric = cur_lyric
-                    last_edit_ts = now
+                except discord.HTTPException as exc:
+                    if exc.status == 429:
+                        await asyncio.sleep(3.0)
+                        continue
+                    break
                 except Exception:
                     break
         except asyncio.CancelledError:
