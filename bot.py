@@ -707,8 +707,8 @@ DEFAULT_REACTIONS = {
     "fail": "❌",
     "success": "",
     "quiz_correct": "🎉",
-    "restart": "🔄",
-    "restart_done": "✅",
+    "restart": "<a:apple_loading:1586068899147817112>",
+    "restart_done": "<a:apple_check:1586068980601196676>",
     "blocked": "🚨",
 }
 
