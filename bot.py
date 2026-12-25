@@ -1440,7 +1440,7 @@ class GuildPlayer:
             self.last_played_track = track
             self.recent_urls.append(track.webpage_url)
             try:
-                track = await asyncio.to_thread(ensure_track_downloaded_sync, track, False)
+                track = await asyncio.to_thread(ensure_track_downloaded_sync, track, True)
             except DRMBlockedError as exc:
                 print(f"[DRM 제한 → 사용자에게 선택 요청] {track.title}: {exc}")
                 channel = self.bot.get_channel(self.text_channel_id) if self.text_channel_id else None
@@ -1672,7 +1672,7 @@ async def enqueue_and_play(interaction: discord.Interaction, url: str, fallback_
 
     try:
         track = await asyncio.to_thread(
-            download_track_sync, url, interaction.user.display_name, fallback_query, False
+            download_track_sync, url, interaction.user.display_name, fallback_query, True
         )
     except DRMBlockedError as exc:
         print(f"[DRM 제한 → 사용자에게 선택 요청] {fallback_query or exc.query}: {exc}")
