@@ -2850,8 +2850,8 @@ async def restart_cmd(interaction: discord.Interaction):
             pass
     await asyncio.sleep(0.5)
     script_path = os.path.abspath(__file__)
-    print(f"[원격 재시작] 요청자={interaction.user} → execv 재기동")
-    os.execv(sys.executable, [sys.executable, script_path] + sys.argv[1:])
+    print(f"[원격 재시작] 요청자={interaction.user} → 재기동")
+    _relaunch_self(script_path)
 
 
 @bot.tree.command(name="이모지", description="상황별 자동 반응 이모지를 커스텀해요 (서버 커스텀 이모지 가능!)")
@@ -2957,10 +2957,20 @@ def _start_cloud_health_server():
     t.start()
 
 
+def _relaunch_self(script_path: str) -> None:
+    import subprocess
+    if os.name == "nt":
+        # Windows os.execv breaks when paths contain spaces — Popen + exit is rock-solid
+        subprocess.Popen([sys.executable, script_path] + sys.argv[1:], cwd=os.path.dirname(script_path))
+        os._exit(0)
+    else:
+        os.execv(sys.executable, [sys.executable, script_path] + sys.argv[1:])
+
+
 def auto_update_self() -> None:
-    """A7(Android proot)에서 봇을 켤 때 GitHub의 최신 bot.py를 스스로 받아 교체한다.
-    받은 파일이 지금 것과 다르면 새 코드로 바로 재시작(execv). 실패해도 그냥 켌다."""
-    if os.getenv("AUTO_UPDATE", "1") == "0" or not is_android_env():
+    """A7·PC에서 봇을 켤 때 GitHub의 최신 bot.py를 스스로 받아 교체한다.
+    받은 파일이 지금 것과 다르면 새 코드로 바로 재시작. 실패해도 그냥 켌다."""
+    if os.getenv("AUTO_UPDATE", "1") == "0":
         return
     if os.getenv("RENDER") or os.getenv("PORT"):
         return
@@ -2986,7 +2996,7 @@ def auto_update_self() -> None:
             f.write(new_bytes)
         os.replace(tmp, path)
         print(f"[자동 업데이트] 새 버전 받았어 ({len(new_bytes)} bytes) → 재시작")
-        os.execv(sys.executable, [sys.executable, path] + sys.argv[1:])
+        _relaunch_self(path)
     except Exception as exc:
         print(f"[자동 업데이트] 건너뜀: {exc}")
 
