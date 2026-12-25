@@ -698,12 +698,14 @@ AUDIO_FILTER_CHAINS = {
 
 STATS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stats.json")
 REACTIONS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "reactions.json")
+RESTART_NOTICE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "restart_notice.json")
 
 DEFAULT_REACTIONS = {
     "fail": "❌",
     "success": "",
     "quiz_correct": "🎉",
     "restart": "🔄",
+    "restart_done": "✅",
     "blocked": "🚨",
 }
 
@@ -712,6 +714,7 @@ REACTION_LABELS = {
     "success": "노래 재생 시작",
     "quiz_correct": "퀴즈 정답",
     "restart": "재시작 실행",
+    "restart_done": "재시작 완료",
     "blocked": "재시작 권한 차단",
 }
 
@@ -1917,6 +1920,30 @@ class MusicBot(commands.Bot):
             print("[주의] ffmpeg 가 PATH 에 없습니다. winget install Gyan.FFmpeg 로 설치해 주세요.")
         else:
             print(f"[확인] ffmpeg 경로: {shutil.which('ffmpeg')}")
+        if os.path.exists(RESTART_NOTICE_FILE):
+            import json
+            try:
+                with open(RESTART_NOTICE_FILE, "r", encoding="utf-8") as f:
+                    info = json.load(f)
+                os.remove(RESTART_NOTICE_FILE)
+                ch = self.get_channel(int(info.get("channel_id", 0))) or await self.fetch_channel(int(info.get("channel_id", 0)))
+                msg = await ch.fetch_message(int(info.get("message_id", 0)))
+                gid = int(info.get("guild_id", 0))
+                done_emoji = get_reaction_emoji(gid, "restart_done") or "✅"
+                old_emoji = get_reaction_emoji(gid, "restart")
+                await msg.edit(content=f"{done_emoji} **업데이트 및 재시작 완료!**")
+                if old_emoji and self.user:
+                    try:
+                        await msg.remove_reaction(old_emoji, self.user)
+                    except Exception:
+                        pass
+                await safe_add_reaction(msg, gid, "restart_done")
+            except Exception as exc:
+                print(f"[재시작 완료 표시 오류] {exc}")
+                try:
+                    os.remove(RESTART_NOTICE_FILE)
+                except Exception:
+                    pass
 
     def _count_humans_in_vc(self, guild: discord.Guild, vc: discord.VoiceClient) -> int:
         channel = guild.get_channel(vc.channel.id) or vc.channel
@@ -2886,10 +2913,18 @@ async def restart_cmd(interaction: discord.Interaction):
         await interaction.response.send_message("권한 확인에 실패했어!", ephemeral=True)
         return
 
-    await interaction.response.send_message("🔄 **업데이트 및 재시작 중...** 5~10초 뒤에 다시 온라인 돼! (재생 중 카드는 먼저 정리할게)")
+    restart_emoji = get_reaction_emoji(interaction.guild_id, "restart") or "🔄"
+    await interaction.response.send_message(f"{restart_emoji} **업데이트 및 재시작 중...** 잠시만 기다려 줘! (재생 중 카드는 먼저 정리할게)")
     try:
         msg = await interaction.original_response()
         await safe_add_reaction(msg, interaction.guild_id, "restart")
+        import json
+        with open(RESTART_NOTICE_FILE, "w", encoding="utf-8") as f:
+            json.dump({
+                "guild_id": interaction.guild_id,
+                "channel_id": msg.channel.id,
+                "message_id": msg.id,
+            }, f)
     except Exception:
         pass
     for player in list(bot.players.values()):
@@ -2917,6 +2952,7 @@ async def restart_cmd(interaction: discord.Interaction):
         app_commands.Choice(name="노래 재생 시작", value="success"),
         app_commands.Choice(name="퀴즈 정답", value="quiz_correct"),
         app_commands.Choice(name="재시작 실행", value="restart"),
+        app_commands.Choice(name="재시작 완료", value="restart_done"),
         app_commands.Choice(name="재시작 권한 차단", value="blocked"),
     ]
 )
