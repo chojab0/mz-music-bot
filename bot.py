@@ -347,7 +347,7 @@ def fetch_playlist_tracks_sync(url: str, requester: str, limit: int = MAX_PLAYLI
         return pl_title, tracks
 
 
-def download_track_sync(url: str, requester: str) -> Track:
+def _download_single_url_sync(url: str, requester: str) -> Track:
     client_attempts = [
         None,
         ["mweb"],
@@ -405,10 +405,49 @@ def download_track_sync(url: str, requester: str) -> Track:
     raise RuntimeError("오디오 다운로드 실패")
 
 
+def download_track_sync(url: str, requester: str, fallback_query: Optional[str] = None) -> Track:
+    try:
+        return _download_single_url_sync(url, requester)
+    except Exception as exc:
+        is_yt = "youtube.com" in url.lower() or "youtu.be" in url.lower()
+        msg = clean_error(exc).lower()
+        blocked = any(k in msg for k in ("sign in", "not a bot", "403", "forbidden", "drm", "requested format", "unavailable"))
+        if not (is_yt and blocked):
+            raise
+
+        # 1) 제목이 없으면 메타데이터만 간단히 조회해 보기 (실패해도 무시)
+        search_q = (fallback_query or "").strip()
+        if not search_q:
+            try:
+                with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "skip_download": True}) as ydl:
+                    meta = ydl.extract_info(url.strip(), download=False)
+                    if meta and meta.get("title"):
+                        search_q = meta["title"]
+            except Exception:
+                pass
+        if not search_q:
+            raise
+
+        clean_q = re.sub(r"[\(\[\{].*?[\)\]\}]", " ", search_q)
+        clean_q = re.sub(r"\s+", " ", clean_q).strip() or search_q
+        print(f"[SoundCloud 자동 폴백] 유튜브 제한 감지 → '{clean_q}' 검색 중...")
+        candidates = search_tracks_sync(clean_q, max_results=3, source="soundcloud")
+        if not candidates:
+            raise exc
+        for cand in candidates:
+            try:
+                track = _download_single_url_sync(cand.webpage_url, requester)
+                print(f"[SoundCloud 자동 폴백] 성공: {track.title}")
+                return track
+            except Exception as sc_exc:
+                print(f"[SoundCloud 자동 폴백] 후보 실패 ({cand.title}): {clean_error(sc_exc)[:60]}")
+        raise exc
+
+
 def ensure_track_downloaded_sync(track: Track) -> Track:
     if track.local_path and os.path.exists(track.local_path):
         return track
-    dl = download_track_sync(track.webpage_url, track.requester)
+    dl = download_track_sync(track.webpage_url, track.requester, fallback_query=track.title)
     track.local_path = dl.local_path
     track.title = dl.title or track.title
     track.duration = dl.duration or track.duration
@@ -1176,7 +1215,7 @@ async def ensure_voice_user(interaction: discord.Interaction) -> Optional[discor
     return await target_channel.connect()
 
 
-async def enqueue_and_play(interaction: discord.Interaction, url: str):
+async def enqueue_and_play(interaction: discord.Interaction, url: str, fallback_query: Optional[str] = None):
     vc = await ensure_voice_user(interaction)
     if not vc:
         return
@@ -1210,7 +1249,7 @@ async def enqueue_and_play(interaction: discord.Interaction, url: str):
         return
 
     try:
-        track = await asyncio.to_thread(download_track_sync, url, interaction.user.display_name)
+        track = await asyncio.to_thread(download_track_sync, url, interaction.user.display_name, fallback_query)
     except Exception as exc:
         err_msg = clean_error(exc)
         print(f"[다운로드 오류] {err_msg}")
@@ -1318,7 +1357,7 @@ class TrackSelect(discord.ui.Select):
             embed=None,
             view=None,
         )
-        await enqueue_and_play(interaction, chosen.webpage_url)
+        await enqueue_and_play(interaction, chosen.webpage_url, fallback_query=chosen.title)
         await delete_ephemeral_safely(interaction)
 
 
