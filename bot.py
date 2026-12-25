@@ -134,6 +134,151 @@ class Track:
     local_path: Optional[str] = None
     mr_path: Optional[str] = None
     mr_mode: Optional[str] = None  # "ai" | "yt_mr" | None
+    lyrics_synced: Optional[list[tuple[float, str]]] = None
+    lyrics_plain: Optional[str] = None
+    lyrics_fetched: bool = False
+
+
+LRC_LINE_RE = re.compile(r"\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\](.*)")
+
+
+def parse_lrc(lrc_text: str) -> list[tuple[float, str]]:
+    lines: list[tuple[float, str]] = []
+    for raw in (lrc_text or "").splitlines():
+        m = LRC_LINE_RE.match(raw.strip())
+        if not m:
+            continue
+        mins = int(m.group(1))
+        secs = int(m.group(2))
+        frac = m.group(3) or "0"
+        ms = int(frac.ljust(3, "0")[:3])
+        text = m.group(4).strip()
+        if text:
+            lines.append((mins * 60 + secs + ms / 1000.0, text))
+    lines.sort(key=lambda x: x[0])
+    return lines
+
+
+def get_current_lyric_line(track: Optional[Track], pos: float) -> Optional[str]:
+    if not track or not track.lyrics_synced:
+        return None
+    cur: Optional[str] = None
+    for ts, text in track.lyrics_synced:
+        if ts <= pos + 0.5:
+            cur = text
+        else:
+            break
+    return cur
+
+
+def _fetch_lrclib_query(query: str) -> list[dict]:
+    import json
+    import urllib.parse
+    import urllib.request
+
+    q = urllib.parse.urlencode({"q": query})
+    req = urllib.request.Request(
+        f"https://lrclib.net/api/search?{q}",
+        headers={"User-Agent": "mz-music-bot/1.0 (https://github.com/chojab0/mz-music-bot)"},
+    )
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+    return data if isinstance(data, list) else []
+
+
+def fetch_lyrics_sync(track: Track) -> tuple[Optional[list[tuple[float, str]]], Optional[str]]:
+    clean_title = _clean_search_query(track.title)
+    artist = re.sub(r"\s*-\s*Topic$", "", (track.uploader or "")).strip()
+    queries = []
+    if clean_title:
+        queries.append(clean_title)
+    if artist and clean_title and artist.lower() not in clean_title.lower():
+        queries.append(f"{artist} {clean_title}")
+    if " - " in clean_title:
+        parts = [p.strip() for p in clean_title.split(" - ", 1) if p.strip()]
+        if len(parts) == 2:
+            queries.append(f"{parts[1]} {parts[0]}")
+
+    best: Optional[dict] = None
+    best_score = -1
+    for q in queries:
+        try:
+            items = _fetch_lrclib_query(q)
+        except Exception as exc:
+            print(f"[가사 검색 오류] {q}: {exc}")
+            continue
+        for item in items[:10]:
+            synced = item.get("syncedLyrics") or ""
+            plain = item.get("plainLyrics") or ""
+            if not synced and not plain:
+                continue
+            score = 0
+            if synced:
+                score += 10
+            dur = item.get("duration")
+            if track.duration and dur:
+                diff = abs(float(dur) - float(track.duration))
+                if diff <= 3:
+                    score += 8
+                elif diff <= 8:
+                    score += 5
+                elif diff > 30:
+                    score -= 4
+            if score > best_score:
+                best_score = score
+                best = item
+        if best and best_score >= 15:
+            break
+
+    if not best:
+        return None, None
+    synced_list = parse_lrc(best.get("syncedLyrics") or "") or None
+    plain_text = (best.get("plainLyrics") or "").strip() or None
+    return synced_list, plain_text
+
+
+def build_lyrics_embed(track: Track, pos: float) -> discord.Embed:
+    title = truncate(track.title, 80)
+    if track.lyrics_synced:
+        cur_idx = -1
+        for i, (ts, _text) in enumerate(track.lyrics_synced):
+            if ts <= pos + 0.5:
+                cur_idx = i
+            else:
+                break
+        lines = []
+        for i, (_ts, text) in enumerate(track.lyrics_synced):
+            if i == cur_idx:
+                lines.append(f"**▶ {text}**")
+            else:
+                lines.append(text)
+        body = "\n".join(lines)
+        if len(body) > 3900:
+            start = max(0, cur_idx - 12)
+            snippet = lines[start : start + 45]
+            body = "\n".join(snippet)
+            if len(body) > 3900:
+                body = body[:3890] + "\n…"
+        footer = "lrclib.net · 싱크 가사"
+    elif track.lyrics_plain:
+        body = track.lyrics_plain
+        if len(body) > 3900:
+            body = body[:3890] + "\n…"
+        footer = "lrclib.net · 일반 가사"
+    else:
+        body = "이 곡의 가사를 못 찾았어! 😅"
+        footer = "lrclib.net"
+
+    embed = discord.Embed(
+        title=f"🎤 {title}",
+        url=track.webpage_url,
+        description=body,
+        color=discord.Color.from_rgb(25, 25, 28),
+    )
+    if track.thumbnail:
+        embed.set_thumbnail(url=track.thumbnail)
+    embed.set_footer(text=footer)
+    return embed
 
 
 def demucs_available() -> bool:
@@ -767,6 +912,21 @@ class PlayerControlsView(discord.ui.View):
             return
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
+    @discord.ui.button(label="가사", emoji="🎵", style=discord.ButtonStyle.secondary, row=2)
+    async def lyrics_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        track = self.player.current
+        if not track:
+            await interaction.response.send_message("지금 재생 중인 곡이 없어!", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        if not track.lyrics_fetched:
+            synced, plain = await asyncio.to_thread(fetch_lyrics_sync, track)
+            track.lyrics_synced = synced
+            track.lyrics_plain = plain
+            track.lyrics_fetched = True
+        embed = build_lyrics_embed(track, self.player.get_position())
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
 
 class GuildPlayer:
     def __init__(self, bot: commands.Bot, guild_id: int):
@@ -842,14 +1002,18 @@ class GuildPlayer:
             badges.append(f"대기 {len(self.queue)}곡")
 
         bar = make_progress_bar(pos, track.duration)
+        cur_lyric = get_current_lyric_line(track, pos)
+        desc = (
+            f"{bar}\n"
+            f"`{format_duration(pos)} / {format_duration(track.duration)}` · {track.source_name} · 요청 `{track.requester}`\n"
+            + " · ".join(badges)
+        )
+        if cur_lyric:
+            desc += f"\n> 🎤 **{truncate(cur_lyric, 80)}**"
         embed = discord.Embed(
             title=track.title,
             url=track.webpage_url,
-            description=(
-                f"{bar}\n"
-                f"`{format_duration(pos)} / {format_duration(track.duration)}` · {track.source_name} · 요청 `{track.requester}`\n"
-                + " · ".join(badges)
-            ),
+            description=desc,
             color=discord.Color.from_rgb(30, 215, 96) if self.sing_mode else discord.Color.from_rgb(25, 25, 28),
         )
         embed.set_author(name="지금 재생 중")
@@ -915,10 +1079,23 @@ class GuildPlayer:
             self.progress_task.cancel()
         self.progress_task = None
 
+    async def _fetch_lyrics_bg(self, track: Track, gen: int):
+        if track.lyrics_fetched:
+            return
+        try:
+            synced, plain = await asyncio.to_thread(fetch_lyrics_sync, track)
+            track.lyrics_synced = synced
+            track.lyrics_plain = plain
+            track.lyrics_fetched = True
+            if gen == self.play_gen and self.now_playing_message and synced:
+                await self.now_playing_message.edit(embed=self.make_now_playing_embed())
+        except Exception as exc:
+            print(f"[백그라운드 가사 오류] {exc}")
+
     async def _progress_loop(self, gen: int):
         try:
             while gen == self.play_gen:
-                await asyncio.sleep(5.0)
+                await asyncio.sleep(3.5)
                 if gen != self.play_gen:
                     break
                 vc = self.get_vc()
@@ -1241,6 +1418,7 @@ class GuildPlayer:
                         except Exception:
                             pass
                     self.start_progress_loop()
+                    asyncio.create_task(self._fetch_lyrics_bg(track, my_gen))
                 except Exception as exc:
                     print(f"[카드 전송 실패] {exc}")
 
@@ -1915,6 +2093,23 @@ async def queue_cmd(interaction: discord.Interaction):
         await interaction.response.send_message("대기열이 비어 있어!", ephemeral=True)
         return
     await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="가사", description="지금 재생 중인 곡의 가사를 보여줘요 (싱크 지원)")
+async def lyrics_cmd(interaction: discord.Interaction):
+    player = bot.get_player(interaction.guild_id)
+    track = player.current
+    if not track:
+        await interaction.response.send_message("지금 재생 중인 곡이 없어!", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    if not track.lyrics_fetched:
+        synced, plain = await asyncio.to_thread(fetch_lyrics_sync, track)
+        track.lyrics_synced = synced
+        track.lyrics_plain = plain
+        track.lyrics_fetched = True
+    embed = build_lyrics_embed(track, player.get_position())
+    await interaction.followup.send(embed=embed, ephemeral=True)
 
 
 @bot.tree.command(name="정지", description="재생을 멈추고 대기열을 비워요")
