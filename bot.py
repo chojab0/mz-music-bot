@@ -452,27 +452,21 @@ def _pick_gemini_models(api_key: str) -> list[str]:
     return candidates
 
 
-def translate_lyrics_gemini_sync(track: Track, lines: list[str]) -> Optional[list[str]]:
+def _call_gemini_text(prompt: str, json_mode: bool = False, temperature: float = 0.5) -> Optional[str]:
     global _GEMINI_WORKING_MODEL
     import json
     import urllib.error
     import urllib.request
 
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if not api_key or not lines:
+    if not api_key:
         return None
-
-    numbered = "\n".join(f"{i+1}. {ln}" for i, ln in enumerate(lines))
-    prompt = (
-        f"노래 '{track.title}'의 가사를 한국어로 자연스럽게 의역해 줘.\n"
-        "- 직역·번역기 말투('당신의 사랑이 될 수 없습니다' 같은 딱딱한 표현) 절대 금지!\n"
-        "- 실제 한국어 노래 가사/자막처럼 자연스럽고 감성적인 반말 또는 노래 분위기에 맞는 말투로 번역해.\n"
-        f"- 반드시 입력 줄 수({len(lines)}개)와 정확히 같은 길이의 JSON 문자열 배열([\"...\", ...])만 출력해. 다른 설명이나 마크다운 코드블록 없이 JSON 배열만 반환해.\n\n"
-        f"{numbered}"
-    )
+    gen_cfg: dict = {"temperature": temperature}
+    if json_mode:
+        gen_cfg["responseMimeType"] = "application/json"
     body = json.dumps({
         "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.4, "responseMimeType": "application/json"},
+        "generationConfig": gen_cfg,
     }).encode("utf-8")
 
     last_err = None
@@ -489,25 +483,49 @@ def translate_lyrics_gemini_sync(track: Track, lines: list[str]) -> Optional[lis
                 .get("text", "")
                 .strip()
             )
-            if text.startswith("```"):
-                text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.S).strip()
-            arr = json.loads(text)
-            if isinstance(arr, list) and len(arr) == len(lines):
+            if text:
                 _GEMINI_WORKING_MODEL = model
-                print(f"[Gemini 번역 성공] model={model} lines={len(lines)}")
-                return [str(x).strip() for x in arr]
-            print(f"[Gemini 번역 길이 불일치] model={model} expected={len(lines)} got={len(arr) if isinstance(arr, list) else type(arr)}")
-            return None
+                return text
         except urllib.error.HTTPError as exc:
             last_err = f"{model}: HTTP {exc.code}"
             if exc.code in (400, 404, 429, 500, 503):
                 continue
-            print(f"[Gemini 번역 오류] {last_err}")
+            print(f"[Gemini 오류] {last_err}")
             return None
         except Exception as exc:
             last_err = f"{model}: {exc}"
             continue
-    print(f"[Gemini 번역 오류] {last_err}")
+    print(f"[Gemini 오류] {last_err}")
+    return None
+
+
+def translate_lyrics_gemini_sync(track: Track, lines: list[str]) -> Optional[list[str]]:
+    import json
+
+    if not lines:
+        return None
+
+    numbered = "\n".join(f"{i+1}. {ln}" for i, ln in enumerate(lines))
+    prompt = (
+        f"노래 '{track.title}'의 가사를 한국어로 자연스럽게 의역해 줘.\n"
+        "- 직역·번역기 말투('당신의 사랑이 될 수 없습니다' 같은 딱딱한 표현) 절대 금지!\n"
+        "- 실제 한국어 노래 가사/자막처럼 자연스럽고 감성적인 반말 또는 노래 분위기에 맞는 말투로 번역해.\n"
+        f"- 반드시 입력 줄 수({len(lines)}개)와 정확히 같은 길이의 JSON 문자열 배열([\"...\", ...])만 출력해. 다른 설명이나 마크다운 코드블록 없이 JSON 배열만 반환해.\n\n"
+        f"{numbered}"
+    )
+    text = _call_gemini_text(prompt, json_mode=True, temperature=0.4)
+    if not text:
+        return None
+    try:
+        if text.startswith("```"):
+            text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.S).strip()
+        arr = json.loads(text)
+        if isinstance(arr, list) and len(arr) == len(lines):
+            print(f"[Gemini 번역 성공] model={_GEMINI_WORKING_MODEL} lines={len(lines)}")
+            return [str(x).strip() for x in arr]
+        print(f"[Gemini 번역 길이 불일치] expected={len(lines)} got={len(arr) if isinstance(arr, list) else type(arr)}")
+    except Exception as exc:
+        print(f"[Gemini 번역 파싱 오류] {exc}")
     return None
 
 
@@ -2996,6 +3014,155 @@ async def emoji_cmd(
         await interaction.response.send_message(f"✅ **{label}** 반응 이모지를 {val} 로 바꿨어!", ephemeral=True)
     else:
         await interaction.response.send_message(f"🔕 **{label}** 자동 반응을 껐어!", ephemeral=True)
+
+
+SLEEP_TIMER_TASKS: dict[int, asyncio.Task] = {}
+
+
+@bot.tree.command(name="추천", description="분위기나 상황을 적으면 Gemini가 5곡을 선곡해 대기열에 바로 넣어줘요")
+@app_commands.describe(분위기="예: 비 오는 새벽 감성, 텐션 터지는 게임 브금")
+async def recommend_cmd(interaction: discord.Interaction, 분위기: str):
+    import json
+    if not os.getenv("GEMINI_API_KEY", "").strip():
+        await interaction.response.send_message("먼저 `/번역키`로 무료 Gemini API 키를 등록해 줘!", ephemeral=True)
+        return
+    await interaction.response.defer()
+    vc = await ensure_voice_user(interaction)
+    if not vc:
+        return
+
+    prompt = (
+        f"'{분위기}' 분위기에 진짜 딱 맞는 실존하는 인기 노래 5곡을 추천해 줘 (한국어 곡 + 해외 곡 자연스럽게 섞어도 좋아).\n"
+        "반드시 '가수 - 곡명' 형식의 문자열 5개 JSON 배열([\"...\", ...])만 출력해. 설명이나 마크다운 금지."
+    )
+    raw = await asyncio.to_thread(_call_gemini_text, prompt, True, 0.7)
+    if not raw:
+        await interaction.followup.send("지금 Gemini 응답이 지연돼서 추천을 못 받아 왔어! 잠깐 뒤에 다시 해 줘 😅")
+        return
+    try:
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.S).strip()
+        songs = json.loads(cleaned)
+        if not isinstance(songs, list):
+            raise ValueError("not a list")
+        songs = [str(s).strip() for s in songs if str(s).strip()][:5]
+    except Exception:
+        await interaction.followup.send("추천 목록 파싱에 실패했어! 다시 한 번만 쳐 줘 😅")
+        return
+
+    player = bot.get_player(interaction.guild_id)
+    player.text_channel_id = interaction.channel_id
+    added = []
+    source = "soundcloud" if (os.getenv("RENDER") or os.getenv("PORT")) else "youtube"
+    for song in songs:
+        try:
+            cands = await asyncio.to_thread(search_tracks_sync, song, 2, source)
+            if not cands:
+                continue
+            c = cands[0]
+            t = Track(
+                title=c.title,
+                webpage_url=c.webpage_url,
+                requester=interaction.user.display_name,
+                duration=c.duration,
+                thumbnail=c.thumbnail,
+                uploader=c.uploader,
+                source_name="SoundCloud" if source == "soundcloud" else "YouTube",
+            )
+            player.queue.append(t)
+            added.append(f"• {c.title}")
+        except Exception as exc:
+            print(f"[추천 검색 실패] {song}: {exc}")
+
+    if not added:
+        await interaction.followup.send("추천곡 검색에 실패했어! 다른 분위기로 다시 해 봐 😅")
+        return
+    embed = discord.Embed(
+        title=f"🎧 AI 선곡 — {truncate(분위기, 40)}",
+        description="\n".join(added),
+        color=discord.Color.from_rgb(88, 101, 242),
+    )
+    embed.set_footer(text=f"{len(added)}곡을 대기열에 넣었어!")
+    await interaction.followup.send(embed=embed)
+    if not player.current and not vc.is_playing() and not vc.is_paused():
+        await player.play_next()
+
+
+@bot.tree.command(name="해설", description="지금 재생 중인 곡의 숨은 의미와 비하인드를 3줄로 알려줘요")
+async def explain_cmd(interaction: discord.Interaction):
+    if not os.getenv("GEMINI_API_KEY", "").strip():
+        await interaction.response.send_message("먼저 `/번역키`로 무료 Gemini API 키를 등록해 줘!", ephemeral=True)
+        return
+    player = bot.get_player(interaction.guild_id)
+    if not player.current:
+        await interaction.response.send_message("지금 재생 중인 곡이 없어!", ephemeral=True)
+        return
+    await interaction.response.defer()
+    track = player.current
+    prompt = (
+        f"노래 '{track.title}' (업로더/아티스트 힌트: {track.uploader or '알 수 없음'})에 대해 "
+        "한국어로 핵심만 딱 3줄(발매 배경/분위기, 가사 속 숨은 의미, 흥미로운 비하인드) 요약해 줘. "
+        "자연스럽고 친근한 말투로, 확실하지 않은 사실은 단정하지 말고 가사/분위기 중심으로 써 줘."
+    )
+    text = await asyncio.to_thread(_call_gemini_text, prompt, False, 0.5)
+    if not text:
+        await interaction.followup.send("지금 Gemini가 바빠서 해설을 못 가져왔어! 잠깐 뒤에 다시 해 줘 😅")
+        return
+    embed = discord.Embed(
+        title=f"🎙 {truncate(track.title, 70)}",
+        url=track.webpage_url,
+        description=truncate(text, 2000),
+        color=discord.Color.from_rgb(138, 92, 246),
+    )
+    if track.thumbnail:
+        embed.set_thumbnail(url=track.thumbnail)
+    embed.set_footer(text="Gemini 곡 해설")
+    await interaction.followup.send(embed=embed)
+
+
+@bot.tree.command(name="타이머", description="N분 뒤 볼륨을 서서히 줄이면서 자동으로 나가요 (0 입력 시 취소)")
+@app_commands.describe(분="몇 분 뒤에 끌지 (1~180, 0이면 취소)")
+async def sleep_timer_cmd(interaction: discord.Interaction, 분: int):
+    gid = interaction.guild_id
+    old_task = SLEEP_TIMER_TASKS.pop(gid, None)
+    if old_task and not old_task.done():
+        old_task.cancel()
+
+    if 분 <= 0:
+        await interaction.response.send_message("🌙 수면 타이머를 취소했어!", ephemeral=True)
+        return
+    mins = max(1, min(180, 분))
+    await interaction.response.send_message(f"🌙 **{mins}분 뒤** 볼륨을 10초 동안 서서히 줄이고 자동으로 나갈게! 잘 자 ✨")
+
+    channel = interaction.channel
+
+    async def _run_timer():
+        try:
+            total_s = mins * 60
+            fade_s = min(10, total_s)
+            await asyncio.sleep(max(0, total_s - fade_s))
+            player = bot.get_player(gid)
+            vc = player.get_vc()
+            if vc and vc.is_connected() and vc.source and isinstance(vc.source, discord.PCMVolumeTransformer):
+                orig_vol = vc.source.volume
+                steps = fade_s * 2
+                for step in range(1, steps + 1):
+                    await asyncio.sleep(0.5)
+                    if not vc.is_connected() or not vc.source:
+                        break
+                    if isinstance(vc.source, discord.PCMVolumeTransformer):
+                        vc.source.volume = max(0.0, orig_vol * (1.0 - step / steps))
+            await player.stop_and_clear()
+            vc = player.get_vc()
+            if vc and vc.is_connected():
+                await vc.disconnect()
+            if channel:
+                await channel.send("🌙 수면 타이머 종료 — 음악을 끄고 나갔어! 좋은 밤 보내 ✨")
+        except asyncio.CancelledError:
+            pass
+        finally:
+            SLEEP_TIMER_TASKS.pop(gid, None)
+
+    SLEEP_TIMER_TASKS[gid] = asyncio.create_task(_run_timer())
 
 
 @bot.tree.command(name="정지", description="재생을 멈추고 대기열을 비워요")
