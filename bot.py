@@ -138,6 +138,7 @@ class Track:
     lyrics_plain: Optional[str] = None
     lyrics_fetched: bool = False
     lyrics_source: str = ""
+    lyrics_ko: Optional[list[str]] = None
 
 
 LRC_LINE_RE = re.compile(r"\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\](.*)")
@@ -387,6 +388,72 @@ async def _run_live_lyrics(
             break
 
 
+def _is_foreign_lyrics(synced: list[tuple[float, str]]) -> bool:
+    joined = "".join(t for _ts, t in synced)
+    letters = [ch for ch in joined if ch.isalpha()]
+    if len(letters) < 10:
+        return False
+    hangul = sum(1 for ch in letters if "\uac00" <= ch <= "\ud7a3")
+    return (hangul / len(letters)) < 0.25
+
+
+def get_current_lyric_ko(track: Optional[Track], pos: float) -> Optional[str]:
+    if not track or not track.lyrics_synced or not track.lyrics_ko:
+        return None
+    idx = -1
+    for i, (ts, _text) in enumerate(track.lyrics_synced):
+        if ts <= pos + 0.8:
+            idx = i
+        else:
+            break
+    if 0 <= idx < len(track.lyrics_ko):
+        return track.lyrics_ko[idx] or None
+    return None
+
+
+def translate_lyrics_gemini_sync(track: Track, lines: list[str]) -> Optional[list[str]]:
+    import json
+    import urllib.request
+
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key or not lines:
+        return None
+
+    numbered = "\n".join(f"{i+1}. {ln}" for i, ln in enumerate(lines))
+    prompt = (
+        f"노래 '{track.title}'의 가사를 한국어로 자연스럽게 의역해 줘.\n"
+        "- 직역·번역기 말투('당신의 사랑이 될 수 없습니다' 같은 딱딱한 표현) 절대 금지!\n"
+        "- 실제 한국어 노래 가사/자막처럼 자연스럽고 감성적인 반말 또는 노래 분위기에 맞는 말투로 번역해.\n"
+        f"- 반드시 입력 줄 수({len(lines)}개)와 정확히 같은 길이의 JSON 문자열 배열([\"...\", ...])만 출력해. 다른 설명이나 마크다운 코드블록 없이 JSON 배열만 반환해.\n\n"
+        f"{numbered}"
+    )
+    body = json.dumps({
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0.4, "responseMimeType": "application/json"},
+    }).encode("utf-8")
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+    try:
+        raw = urllib.request.urlopen(req, timeout=20).read().decode("utf-8", errors="ignore")
+        data = json.loads(raw)
+        text = (
+            data.get("candidates", [{}])[0]
+            .get("content", {})
+            .get("parts", [{}])[0]
+            .get("text", "")
+            .strip()
+        )
+        if text.startswith("```"):
+            text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.S).strip()
+        arr = json.loads(text)
+        if isinstance(arr, list) and len(arr) == len(lines):
+            return [str(x).strip() for x in arr]
+        print(f"[Gemini 번역 길이 불일치] expected={len(lines)} got={len(arr) if isinstance(arr, list) else type(arr)}")
+    except Exception as exc:
+        print(f"[Gemini 번역 오류] {exc}")
+    return None
+
+
 def build_lyrics_embed(track: Track, pos: float) -> discord.Embed:
     title = truncate(track.title, 80)
     if track.lyrics_synced:
@@ -397,19 +464,27 @@ def build_lyrics_embed(track: Track, pos: float) -> discord.Embed:
             else:
                 break
         lines = []
+        has_ko = bool(track.lyrics_ko and len(track.lyrics_ko) == len(track.lyrics_synced))
         for i, (_ts, text) in enumerate(track.lyrics_synced):
+            ko_line = track.lyrics_ko[i] if has_ko and track.lyrics_ko[i] else ""
             if i == cur_idx:
-                lines.append(f"**▶ {text}**")
+                entry = f"**▶ {text}**"
+                if ko_line:
+                    entry += f"\n-# ↳ {ko_line}"
             else:
-                lines.append(text)
+                entry = text
+                if ko_line:
+                    entry += f"\n-# ↳ {ko_line}"
+            lines.append(entry)
         body = "\n".join(lines)
         if len(body) > 3900:
-            start = max(0, cur_idx - 12)
-            snippet = lines[start : start + 45]
+            start = max(0, cur_idx - (6 if has_ko else 12))
+            count = 20 if has_ko else 45
+            snippet = lines[start : start + count]
             body = "\n".join(snippet)
             if len(body) > 3900:
                 body = body[:3890] + "\n…"
-        footer = f"{track.lyrics_source or 'lrclib.net'} · 싱크 가사"
+        footer = f"{track.lyrics_source or 'lrclib.net'} · 싱크 가사" + (" · Gemini 번역" if has_ko else "")
     elif track.lyrics_plain:
         body = track.lyrics_plain
         if len(body) > 3900:
@@ -1326,7 +1401,10 @@ class GuildPlayer:
         )
         if cur_lyric:
             desc += f"\n> 🎤 **{truncate(cur_lyric, 80)}**"
-            if next_lyric:
+            cur_ko = get_current_lyric_ko(track, pos)
+            if cur_ko:
+                desc += f"\n-# {truncate(cur_ko, 80)}"
+            elif next_lyric:
                 desc += f"\n-# {truncate(next_lyric, 80)}"
         embed = discord.Embed(
             title=track.title,
@@ -1408,6 +1486,13 @@ class GuildPlayer:
             track.lyrics_fetched = True
             if gen == self.play_gen and self.now_playing_message and synced:
                 await self.now_playing_message.edit(embed=self.make_now_playing_embed())
+            if synced and os.getenv("GEMINI_API_KEY", "").strip() and _is_foreign_lyrics(synced):
+                raw_lines = [t for _ts, t in synced]
+                ko_lines = await asyncio.to_thread(translate_lyrics_gemini_sync, track, raw_lines)
+                if ko_lines:
+                    track.lyrics_ko = ko_lines
+                    if gen == self.play_gen and self.now_playing_message:
+                        await self.now_playing_message.edit(embed=self.make_now_playing_embed())
         except Exception as exc:
             print(f"[백그라운드 가사 오류] {exc}")
 
@@ -2687,6 +2772,42 @@ async def quiz_stop_cmd(interaction: discord.Interaction):
     quiz["stop"] = True
     quiz["answer_event"].set()
     await interaction.response.send_message("🛑 퀴즈를 종료하고 점수판을 정리할게!", ephemeral=True)
+
+
+@bot.tree.command(name="번역키", description="(봇 주인 전용) 감성 가사 번역용 무료 Gemini API 키를 비공개로 등록해요")
+@app_commands.describe(키="Google AI Studio에서 발급한 무료 Gemini API 키")
+async def gemini_key_cmd(interaction: discord.Interaction, 키: str):
+    try:
+        app_info = await bot.application_info()
+        owner_ids = set()
+        if app_info.team:
+            owner_ids.update(m.id for m in app_info.team.members)
+        elif app_info.owner:
+            owner_ids.add(app_info.owner.id)
+        if not owner_ids or interaction.user.id not in owner_ids:
+            await interaction.response.send_message("봇 주인만 설정할 수 있어!", ephemeral=True)
+            return
+    except Exception:
+        await interaction.response.send_message("권한 확인에 실패했어!", ephemeral=True)
+        return
+
+    val = (키 or "").strip()
+    if not val:
+        await interaction.response.send_message("빈 키는 저장할 수 없어!", ephemeral=True)
+        return
+    os.environ["GEMINI_API_KEY"] = val
+    env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    try:
+        lines = []
+        if os.path.exists(env_path):
+            with open(env_path, "r", encoding="utf-8") as f:
+                lines = [ln for ln in f.read().splitlines() if not ln.startswith("GEMINI_API_KEY=")]
+        lines.append(f"GEMINI_API_KEY={val}")
+        with open(env_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        await interaction.response.send_message("✨ Gemini 가사 번역 키 저장 완료! (이제 외국어 곡 틀면 자동으로 감성 한국어 번역 떠!)", ephemeral=True)
+    except Exception as exc:
+        await interaction.response.send_message(f"메모리엔 적용됐지만 `.env` 저장 실패: `{exc}`", ephemeral=True)
 
 
 @bot.tree.command(name="재시작", description="(봇 주인 전용) GitHub 최신 버전으로 업데이트하고 재시작해요")
