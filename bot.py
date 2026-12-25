@@ -347,12 +347,52 @@ def fetch_lyrics_sync(track: Track) -> tuple[Optional[list[tuple[float, str]]], 
     return None, None
 
 
+async def _run_live_lyrics(
+    msg: discord.Message,
+    player: "GuildPlayer",
+    track: Track,
+    gen: int,
+):
+    if not track.lyrics_synced:
+        return
+    started = time.monotonic()
+    last_idx = -2
+    while (time.monotonic() - started) < 300.0:
+        await asyncio.sleep(2.0)
+        if gen != player.play_gen or player.current is not track:
+            break
+        vc = player.get_vc()
+        if not vc or not vc.is_connected():
+            break
+        if vc.is_paused():
+            continue
+        pos = player.get_position()
+        cur_idx = -1
+        for i, (ts, _text) in enumerate(track.lyrics_synced):
+            if ts <= pos + 0.8:
+                cur_idx = i
+            else:
+                break
+        if cur_idx == last_idx:
+            continue
+        try:
+            await msg.edit(embed=build_lyrics_embed(track, pos))
+            last_idx = cur_idx
+        except discord.HTTPException as exc:
+            if exc.status == 429:
+                await asyncio.sleep(3.0)
+                continue
+            break
+        except Exception:
+            break
+
+
 def build_lyrics_embed(track: Track, pos: float) -> discord.Embed:
     title = truncate(track.title, 80)
     if track.lyrics_synced:
         cur_idx = -1
         for i, (ts, _text) in enumerate(track.lyrics_synced):
-            if ts <= pos + 0.5:
+            if ts <= pos + 0.8:
                 cur_idx = i
             else:
                 break
@@ -1167,7 +1207,8 @@ class PlayerControlsView(discord.ui.View):
             track.lyrics_plain = plain
             track.lyrics_fetched = True
         embed = build_lyrics_embed(track, self.player.get_position())
-        await interaction.followup.send(embed=embed, ephemeral=True)
+        sent = await interaction.followup.send(embed=embed, ephemeral=True, wait=True)
+        asyncio.create_task(_run_live_lyrics(sent, self.player, track, self.player.play_gen))
 
 
 class GuildPlayer:
@@ -2367,7 +2408,8 @@ async def lyrics_cmd(interaction: discord.Interaction):
         track.lyrics_plain = plain
         track.lyrics_fetched = True
     embed = build_lyrics_embed(track, player.get_position())
-    await interaction.followup.send(embed=embed, ephemeral=True)
+    sent = await interaction.followup.send(embed=embed, ephemeral=True, wait=True)
+    asyncio.create_task(_run_live_lyrics(sent, player, track, player.play_gen))
 
 
 @bot.tree.command(name="차트", description="이 서버에서 많이 들은 노래 TOP 10과 1위 DJ를 보여줘요")
