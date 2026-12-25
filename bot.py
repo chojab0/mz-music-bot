@@ -278,7 +278,12 @@ def make_progress_bar(pos: int, total: Optional[int], length: int = 12) -> str:
     return "▬" * idx + "●" + "▬" * (length - idx - 1)
 
 
-WARM_VOCAL_CUT_FILTER = "pan=stereo|c0=0.7*c0-0.7*c1|c1=0.7*c1-0.7*c0"
+WARM_VOCAL_CUT_FILTER = (
+    "asplit=2[low][high];"
+    "[low]lowpass=f=120:p=2[l];"
+    "[high]highpass=f=120:p=2,pan=stereo|c0=0.7*c0-0.7*c1|c1=0.7*c1-0.7*c0[h];"
+    "[l][h]amix=inputs=2:normalize=0"
+)
 
 
 def build_ffmpeg_options(seek_seconds: int = 0, audio_filter: str = "off", vocal_cut: bool = False, is_stream: bool = False) -> dict:
