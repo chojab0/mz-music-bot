@@ -171,6 +171,15 @@ def get_current_lyric_line(track: Optional[Track], pos: float) -> Optional[str]:
     return cur
 
 
+def get_next_lyric_wait(track: Optional[Track], pos: float, fallback: float = 5.0) -> float:
+    if not track or not track.lyrics_synced:
+        return fallback
+    for ts, _text in track.lyrics_synced:
+        if ts > pos + 0.15:
+            return max(1.1, min(fallback, ts - pos))
+    return fallback
+
+
 def _fetch_lrclib_query(query: str) -> list[dict]:
     import json
     import urllib.parse
@@ -1093,9 +1102,13 @@ class GuildPlayer:
             print(f"[백그라운드 가사 오류] {exc}")
 
     async def _progress_loop(self, gen: int):
+        last_lyric: Optional[str] = None
+        last_edit_ts: float = time.monotonic()
         try:
             while gen == self.play_gen:
-                await asyncio.sleep(3.5)
+                pos = self.get_position()
+                wait_s = get_next_lyric_wait(self.current, pos, fallback=5.0)
+                await asyncio.sleep(wait_s)
                 if gen != self.play_gen:
                     break
                 vc = self.get_vc()
@@ -1103,8 +1116,14 @@ class GuildPlayer:
                     break
                 if vc.is_paused():
                     continue
+                now = time.monotonic()
+                cur_lyric = get_current_lyric_line(self.current, self.get_position())
+                if cur_lyric == last_lyric and (now - last_edit_ts) < 4.5:
+                    continue
                 try:
                     await self.now_playing_message.edit(embed=self.make_now_playing_embed())
+                    last_lyric = cur_lyric
+                    last_edit_ts = now
                 except Exception:
                     break
         except asyncio.CancelledError:
