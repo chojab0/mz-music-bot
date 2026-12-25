@@ -2517,7 +2517,12 @@ async def restart_cmd(interaction: discord.Interaction):
         await interaction.response.send_message("권한 확인에 실패했어!", ephemeral=True)
         return
 
-    await interaction.response.send_message("🔄 최신 버전 확인하고 재시작할게! 5~10초 뒤에 다시 온라인 돼.", ephemeral=True)
+    await interaction.response.send_message("🔄 재생 카드 정리하고 최신 버전 받아서 재시작할게! 5~10초 뒤에 다시 온라인 돼.", ephemeral=True)
+    for player in list(bot.players.values()):
+        try:
+            await player.stop_and_clear()
+        except Exception as exc:
+            print(f"[재시작 카드 정리 오류] {exc}")
     for vc in list(bot.voice_clients):
         try:
             await vc.disconnect(force=True)
