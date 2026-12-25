@@ -713,8 +713,39 @@ WARM_VOCAL_CUT_FILTER = (
     "[l][m][h]amix=inputs=3:normalize=0"
 )
 
+SING_PROFILES = {
+    "eq_soft": (
+        "asplit=3[lo][mid][hi];"
+        "[lo]lowpass=f=220:p=2[l];"
+        "[hi]highpass=f=5000:p=2[h];"
+        "[mid]highpass=f=220:p=2,lowpass=f=5000:p=2,pan=stereo|c0=0.60*c0-0.45*c1|c1=0.60*c1-0.45*c0[m];"
+        "[l][m][h]amix=inputs=3:normalize=0"
+    ),
+    "eq_mid": WARM_VOCAL_CUT_FILTER,
+    "eq_strong": (
+        "asplit=3[lo][mid][hi];"
+        "[lo]lowpass=f=95:p=2[l];"
+        "[hi]highpass=f=10000:p=2[h];"
+        "[mid]highpass=f=95:p=2,lowpass=f=10000:p=2,pan=stereo|c0=0.65*c0-0.65*c1|c1=0.65*c1-0.65*c0[m];"
+        "[l][m][h]amix=inputs=3:normalize=0"
+    ),
+}
 
-def build_ffmpeg_options(seek_seconds: int = 0, audio_filter: str = "off", vocal_cut: bool = False, is_stream: bool = False) -> dict:
+SING_PROFILE_LABELS = {
+    "eq_soft": "약한 EQ",
+    "eq_mid": "보통 EQ",
+    "eq_strong": "강한 EQ",
+    "mr": "MR 우선",
+}
+
+
+def build_ffmpeg_options(
+    seek_seconds: int = 0,
+    audio_filter: str = "off",
+    vocal_cut: bool = False,
+    is_stream: bool = False,
+    vocal_cut_filter: Optional[str] = None,
+) -> dict:
     before_parts = ["-nostdin", "-threads 2"]
     opts = "-vn -ar 48000 -ac 2"
     if seek_seconds > 0:
@@ -726,7 +757,7 @@ def build_ffmpeg_options(seek_seconds: int = 0, audio_filter: str = "off", vocal
             before_parts.append(f"-ss {ss}")
     chain_parts = []
     if vocal_cut:
-        chain_parts.append(WARM_VOCAL_CUT_FILTER)
+        chain_parts.append(vocal_cut_filter or WARM_VOCAL_CUT_FILTER)
     extra = AUDIO_FILTER_CHAINS.get(audio_filter, "")
     if extra:
         chain_parts.append(extra)
@@ -1224,6 +1255,7 @@ class GuildPlayer:
         self.volume_pct: int = 50
         self.loop_mode: str = "off"  # off | one | all
         self.sing_mode: bool = False
+        self.sing_profile: str = "eq_mid"  # eq_soft | eq_mid | eq_strong | mr
         self.audio_filter: str = "off"  # off | bass | nightcore | slowreverb
         self.autoplay: bool = False
         self.last_played_track: Optional[Track] = None
@@ -1347,12 +1379,13 @@ class GuildPlayer:
             audio_filter=self.audio_filter,
             vocal_cut=use_eq_cut,
             is_stream=is_stream,
+            vocal_cut_filter=SING_PROFILES.get(self.sing_profile, WARM_VOCAL_CUT_FILTER),
         )
         if is_stream:
             existing_before = opts.get("before_options", "").strip()
             reconnect = "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
             opts["before_options"] = f"{reconnect} {existing_before}".strip()
-        print(f"[재생 파이프] filter={self.audio_filter} eq_cut={use_eq_cut} seek={seek_seconds}s stream={is_stream} opts={opts['options']}")
+        print(f"[재생 파이프] filter={self.audio_filter} eq_cut={use_eq_cut} profile={self.sing_profile} seek={seek_seconds}s stream={is_stream} opts={opts['options']}")
         audio = discord.FFmpegPCMAudio(path, **opts)
         return discord.PCMVolumeTransformer(audio, volume=self.volume_pct / 100.0)
 
@@ -1463,20 +1496,20 @@ class GuildPlayer:
                 else:
                     await notify_cb("`demucs` 미설치라 유튜브 MR/반주를 찾는 중이야... (`install_ai_mr.bat` 실행 시 AI 분리 ON!)")
 
-        # 2.5) 클라우드(Render)·A7(Android proot)에선 다른 곡(MR) 찾지 않고 원곡 그대로 3밴드 EQ 보컬 컷!
-        if os.getenv("RENDER") or os.getenv("PORT") or is_android_env():
+        # 2.5) 클라우드(Render)·A7(Android proot)에선 사용자가 'mr' 모드를 고른 게 아니면 원곡 그대로 EQ 보컬 컷!
+        if (os.getenv("RENDER") or os.getenv("PORT") or is_android_env()) and self.sing_profile != "mr":
             track.mr_path = None
             track.mr_mode = "eq"
-            return "실시간 보컬 컷 (EQ)"
+            return SING_PROFILE_LABELS.get(self.sing_profile, "실시간 보컬 컷 (EQ)")
 
-        # 3) Fallback on PC: YouTube MR / instrumental search -> if not found, warm EQ vocal cut!
+        # 3) MR 우선 / PC 폴백: YouTube MR / instrumental search -> if not found, EQ vocal cut!
         try:
             mr_file = await asyncio.to_thread(fetch_youtube_mr_sync, track)
             track.mr_path = mr_file
             track.mr_mode = "yt_mr"
             return "MR/반주"
         except Exception as mr_exc:
-            print(f"[MR 검색 실패 → 3밴드 실시간 보컬 컷 EQ 전환] {clean_error(mr_exc)}")
+            print(f"[MR 검색 실패 → 실시간 보컬 컷 EQ 전환] {clean_error(mr_exc)}")
             track.mr_path = None
             track.mr_mode = "eq"
             return "실시간 보컬 컷 (3밴드 EQ)"
@@ -2213,9 +2246,64 @@ async def volume_cmd(interaction: discord.Interaction, 크기: app_commands.Rang
     await interaction.response.send_message(f"🔊 볼륨 **`{player.volume_pct}%`**로 맞췄어!", ephemeral=True)
 
 
-@bot.tree.command(name="sing", description="Sing 모드를 켜거나 꺼요 (AI 보컬 분리 / MR / 3밴드 EQ)")
-async def sing_mode_cmd(interaction: discord.Interaction):
+@bot.tree.command(name="sing", description="Sing 모드를 켜거나 강도(약/보통/강/MR 우선)를 골라요")
+@app_commands.describe(모드="선택 안 하면 현재 모드로 켜기/끄기 토글")
+@app_commands.choices(
+    모드=[
+        app_commands.Choice(name="끄기 (원곡)", value="off"),
+        app_commands.Choice(name="약한 EQ (부드럽게)", value="eq_soft"),
+        app_commands.Choice(name="보통 EQ (균형·기본)", value="eq_mid"),
+        app_commands.Choice(name="강한 EQ (보컬 최대 컷)", value="eq_strong"),
+        app_commands.Choice(name="MR 우선 (진짜 반주 → 없으면 EQ)", value="mr"),
+    ]
+)
+async def sing_mode_cmd(interaction: discord.Interaction, 모드: Optional[app_commands.Choice[str]] = None):
     player = bot.get_player(interaction.guild_id)
+    if 모드 is not None:
+        if 모드.value == "off":
+            player.sing_mode = False
+            if player.current:
+                await interaction.response.defer(ephemeral=True)
+                await player.restart_current_at(player.get_position())
+                if player.now_playing_message:
+                    try:
+                        await player.now_playing_message.edit(
+                            embed=player.make_now_playing_embed(), view=PlayerControlsView(player)
+                        )
+                    except Exception:
+                        pass
+                await interaction.followup.send("🎤 Sing **OFF (원곡 복구!)**", ephemeral=True)
+            else:
+                await interaction.response.send_message("🎤 Sing **OFF**", ephemeral=True)
+            return
+        player.sing_profile = 모드.value
+        if not player.current:
+            player.sing_mode = True
+            await interaction.response.send_message(
+                f"🎤 Sing 모드 설정: **`{SING_PROFILE_LABELS[모드.value]}`** (다음 곡부터 적용!)", ephemeral=True
+            )
+            return
+        await interaction.response.defer(ephemeral=True)
+        # Force re-prepare when switching profile
+        player.current.mr_path = None
+        player.current.mr_mode = None
+        player.sing_mode = False
+        try:
+            mode_label, _ = await player.enable_sing_mode_for_current(interaction)
+        except Exception as exc:
+            await interaction.followup.send(f"Sing 실패: `{clean_error(exc)}`", ephemeral=True)
+            return
+        if player.now_playing_message:
+            try:
+                await player.now_playing_message.edit(
+                    embed=player.make_now_playing_embed(), view=PlayerControlsView(player)
+                )
+            except Exception:
+                pass
+        await interaction.edit_original_response(content=f"🎤 Sing ON · **{mode_label}** 적용!")
+        await delete_ephemeral_safely(interaction, delay=2.5)
+        return
+
     if not player.current:
         await interaction.response.send_message("지금 재생 중인 곡이 없어!", ephemeral=True)
         return
