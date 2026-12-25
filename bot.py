@@ -261,15 +261,30 @@ def make_progress_bar(pos: int, total: Optional[int], length: int = 12) -> str:
     return "▬" * idx + "●" + "▬" * (length - idx - 1)
 
 
-def build_ffmpeg_options(seek_seconds: int = 0, audio_filter: str = "off") -> dict:
+WARM_VOCAL_CUT_FILTER = (
+    "asplit=3[low][mid][high];"
+    "[low]lowpass=f=180,volume=1.15[lo];"
+    "[mid]highpass=f=180,lowpass=f=5000,pan=stereo|c0=c0-c1|c1=c1-c0,volume=0.85[mi];"
+    "[high]highpass=f=5000,volume=0.95[hi];"
+    "[lo][mi][hi]amix=inputs=3:normalize=0,"
+    "equalizer=f=110:t=o:w=1.2:g=2.5,highshelf=f=7500:g=1.5,alimiter=limit=0.95"
+)
+
+
+def build_ffmpeg_options(seek_seconds: int = 0, audio_filter: str = "off", vocal_cut: bool = False) -> dict:
     before_parts = ["-nostdin", "-threads 2"]
     if seek_seconds > 0:
         before_parts.append(f"-ss {max(0, int(seek_seconds))}")
     opts = "-vn -ar 48000 -ac 2"
-    chain = AUDIO_FILTER_CHAINS.get(audio_filter, "")
-    if chain:
+    chain_parts = []
+    if vocal_cut:
+        chain_parts.append(WARM_VOCAL_CUT_FILTER)
+    extra = AUDIO_FILTER_CHAINS.get(audio_filter, "")
+    if extra:
+        chain_parts.append(extra)
+    if chain_parts:
         # No double quotes needed (no spaces inside chain) - avoids Windows shlex/CreateProcess quirks
-        opts += f" -af {chain}"
+        opts += f" -af {','.join(chain_parts)}"
     return {
         "before_options": " ".join(before_parts),
         "options": opts,
@@ -801,17 +816,23 @@ class GuildPlayer:
         return embed
 
     def _active_audio_path(self, track: Track) -> Optional[str]:
-        if self.sing_mode and track.mr_path and os.path.exists(track.mr_path):
-            return track.mr_path
+        if self.sing_mode and track.mr_path and track.mr_mode in ("ai", "yt_mr"):
+            if track.mr_path.startswith(("http://", "https://")) or os.path.exists(track.mr_path):
+                return track.mr_path
         return track.local_path
 
     def _make_source_sync(self, path: str, seek_seconds: int) -> discord.PCMVolumeTransformer:
-        opts = build_ffmpeg_options(seek_seconds=seek_seconds, audio_filter=self.audio_filter)
+        use_eq_cut = bool(self.sing_mode and self.current and self.current.mr_mode == "eq")
+        opts = build_ffmpeg_options(
+            seek_seconds=seek_seconds,
+            audio_filter=self.audio_filter,
+            vocal_cut=use_eq_cut,
+        )
         if path.startswith(("http://", "https://")):
             existing_before = opts.get("before_options", "").strip()
             reconnect = "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
             opts["before_options"] = f"{reconnect} {existing_before}".strip()
-        print(f"[재생 파이프] filter={self.audio_filter} seek={seek_seconds}s stream={path.startswith(('http://', 'https://'))} opts={opts['options']}")
+        print(f"[재생 파이프] filter={self.audio_filter} eq_cut={use_eq_cut} seek={seek_seconds}s stream={path.startswith(('http://', 'https://'))} opts={opts['options']}")
         audio = discord.FFmpegPCMAudio(path, **opts)
         return discord.PCMVolumeTransformer(audio, volume=self.volume_pct / 100.0)
 
@@ -904,11 +925,17 @@ class GuildPlayer:
                 else:
                     await notify_cb("`demucs` 미설치라 유튜브 MR/반주를 찾는 중이야... (`install_ai_mr.bat` 실행 시 AI 분리 ON!)")
 
-        # 3) Fallback: YouTube MR / instrumental search
-        mr_file = await asyncio.to_thread(fetch_youtube_mr_sync, track)
-        track.mr_path = mr_file
-        track.mr_mode = "yt_mr"
-        return "유튜브 MR/반주"
+        # 3) Fallback: MR search (SoundCloud on cloud / YouTube on PC) -> if not found, warm 3-band EQ vocal cut!
+        try:
+            mr_file = await asyncio.to_thread(fetch_youtube_mr_sync, track)
+            track.mr_path = mr_file
+            track.mr_mode = "yt_mr"
+            return "MR/반주"
+        except Exception as mr_exc:
+            print(f"[MR 검색 실패 → 3밴드 실시간 보컬 컷 EQ 전환] {clean_error(mr_exc)}")
+            track.mr_path = None
+            track.mr_mode = "eq"
+            return "실시간 보컬 컷 (3밴드 EQ)"
 
     async def enable_sing_mode_for_current(self, interaction: discord.Interaction) -> tuple[str, int]:
         track = self.current or self.last_played_track
