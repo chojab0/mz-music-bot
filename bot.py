@@ -262,20 +262,24 @@ def make_progress_bar(pos: int, total: Optional[int], length: int = 12) -> str:
 
 
 WARM_VOCAL_CUT_FILTER = (
-    "asplit=3[low][mid][high];"
-    "[low]lowpass=f=180,volume=1.15[lo];"
-    "[mid]highpass=f=180,lowpass=f=5000,pan=stereo|c0=c0-c1|c1=c1-c0,volume=0.85[mi];"
-    "[high]highpass=f=5000,volume=0.95[hi];"
-    "[lo][mi][hi]amix=inputs=3:normalize=0,"
-    "equalizer=f=110:t=o:w=1.2:g=2.5,highshelf=f=7500:g=1.5,alimiter=limit=0.95"
+    "pan=stereo|c0=c0-0.85*c1|c1=c1-0.85*c0,"
+    "bass=g=5:f=110:w=0.6,"
+    "treble=g=2.5:f=7500:w=0.6,"
+    "volume=1.35,"
+    "alimiter=limit=0.95"
 )
 
 
-def build_ffmpeg_options(seek_seconds: int = 0, audio_filter: str = "off", vocal_cut: bool = False) -> dict:
+def build_ffmpeg_options(seek_seconds: int = 0, audio_filter: str = "off", vocal_cut: bool = False, is_stream: bool = False) -> dict:
     before_parts = ["-nostdin", "-threads 2"]
-    if seek_seconds > 0:
-        before_parts.append(f"-ss {max(0, int(seek_seconds))}")
     opts = "-vn -ar 48000 -ac 2"
+    if seek_seconds > 0:
+        ss = max(0, int(seek_seconds))
+        if is_stream:
+            # HTTP/HLS 스트림은 input -ss 대신 output -ss가 훨씬 안정적 (즉시 EOF 방지!)
+            opts = f"-ss {ss} {opts}"
+        else:
+            before_parts.append(f"-ss {ss}")
     chain_parts = []
     if vocal_cut:
         chain_parts.append(WARM_VOCAL_CUT_FILTER)
@@ -823,16 +827,18 @@ class GuildPlayer:
 
     def _make_source_sync(self, path: str, seek_seconds: int) -> discord.PCMVolumeTransformer:
         use_eq_cut = bool(self.sing_mode and self.current and self.current.mr_mode == "eq")
+        is_stream = path.startswith(("http://", "https://"))
         opts = build_ffmpeg_options(
             seek_seconds=seek_seconds,
             audio_filter=self.audio_filter,
             vocal_cut=use_eq_cut,
+            is_stream=is_stream,
         )
-        if path.startswith(("http://", "https://")):
+        if is_stream:
             existing_before = opts.get("before_options", "").strip()
             reconnect = "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
             opts["before_options"] = f"{reconnect} {existing_before}".strip()
-        print(f"[재생 파이프] filter={self.audio_filter} eq_cut={use_eq_cut} seek={seek_seconds}s stream={path.startswith(('http://', 'https://'))} opts={opts['options']}")
+        print(f"[재생 파이프] filter={self.audio_filter} eq_cut={use_eq_cut} seek={seek_seconds}s stream={is_stream} opts={opts['options']}")
         audio = discord.FFmpegPCMAudio(path, **opts)
         return discord.PCMVolumeTransformer(audio, volume=self.volume_pct / 100.0)
 
