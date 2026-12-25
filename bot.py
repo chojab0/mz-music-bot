@@ -2500,6 +2500,35 @@ async def quiz_stop_cmd(interaction: discord.Interaction):
     await interaction.response.send_message("🛑 퀴즈를 종료하고 점수판을 정리할게!", ephemeral=True)
 
 
+@bot.tree.command(name="재시작", description="(봇 주인 전용) GitHub 최신 버전으로 업데이트하고 재시작해요")
+async def restart_cmd(interaction: discord.Interaction):
+    try:
+        app_info = await bot.application_info()
+        owner_ids = set()
+        if app_info.team:
+            owner_ids.update(m.id for m in app_info.team.members)
+        elif app_info.owner:
+            owner_ids.add(app_info.owner.id)
+        if not owner_ids or interaction.user.id not in owner_ids:
+            await interaction.response.send_message("봇 주인만 쓸 수 있는 명령어야! 😅", ephemeral=True)
+            return
+    except Exception as exc:
+        print(f"[재시작 권한 확인 오류] {exc}")
+        await interaction.response.send_message("권한 확인에 실패했어!", ephemeral=True)
+        return
+
+    await interaction.response.send_message("🔄 최신 버전 확인하고 재시작할게! 5~10초 뒤에 다시 온라인 돼.", ephemeral=True)
+    for vc in list(bot.voice_clients):
+        try:
+            await vc.disconnect(force=True)
+        except Exception:
+            pass
+    await asyncio.sleep(0.5)
+    script_path = os.path.abspath(__file__)
+    print(f"[원격 재시작] 요청자={interaction.user} → execv 재기동")
+    os.execv(sys.executable, [sys.executable, script_path] + sys.argv[1:])
+
+
 @bot.tree.command(name="정지", description="재생을 멈추고 대기열을 비워요")
 async def stop(interaction: discord.Interaction):
     player = bot.get_player(interaction.guild_id)
