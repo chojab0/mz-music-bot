@@ -1950,6 +1950,41 @@ def _start_cloud_health_server():
     t.start()
 
 
+def auto_update_self() -> None:
+    """A7(Android proot)에서 봇을 켤 때 GitHub의 최신 bot.py를 스스로 받아 교체한다.
+    받은 파일이 지금 것과 다르면 새 코드로 바로 재시작(execv). 실패해도 그냥 켌다."""
+    if os.getenv("AUTO_UPDATE", "1") == "0" or not is_android_env():
+        return
+    if os.getenv("RENDER") or os.getenv("PORT"):
+        return
+    import base64
+    import json
+    import urllib.request
+
+    try:
+        req = urllib.request.Request(
+            "https://api.github.com/repos/chojab0/mz-music-bot/contents/bot.py?ref=main",
+            headers={"User-Agent": "a7-update"},
+        )
+        d = json.loads(urllib.request.urlopen(req, timeout=20).read())
+        new_bytes = base64.b64decode(d["content"])
+        path = os.path.abspath(__file__)
+        with open(path, "rb") as f:
+            cur_bytes = f.read()
+        if new_bytes == cur_bytes:
+            print("[자동 업데이트] 이미 최신 버전이야.")
+            return
+        tmp = path + ".new"
+        with open(tmp, "wb") as f:
+            f.write(new_bytes)
+        os.replace(tmp, path)
+        print(f"[자동 업데이트] 새 버전 받았어 ({len(new_bytes)} bytes) → 재시작")
+        os.execv(sys.executable, [sys.executable, path] + sys.argv[1:])
+    except Exception as exc:
+        print(f"[자동 업데이트] 건너뜀: {exc}")
+
+
 if __name__ == "__main__":
+    auto_update_self()
     _start_cloud_health_server()
     bot.run(TOKEN)
