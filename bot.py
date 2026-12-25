@@ -395,6 +395,11 @@ def _download_single_url_sync(url: str, requester: str) -> Track:
             last_exc = exc
             msg = clean_error(exc).lower()
             is_yt = "youtube.com" in url.lower() or "youtu.be" in url.lower()
+            is_bot_block = any(k in msg for k in ("sign in", "not a bot"))
+            # 클라우드(Render)에선 첫 시도부터 bot-block 뜨면 5번 재시도 낭비 없이 즉시 SoundCloud 폴백!
+            if is_yt and is_bot_block and (os.getenv("RENDER") or os.getenv("PORT")):
+                print("[클라우드 고속 폴백] 유튜브 봇 차단 감지 → 재시도 생략하고 즉시 SoundCloud로 이동")
+                raise
             retryable = any(k in msg for k in ("403", "forbidden", "requested format", "sign in", "drm", "unavailable"))
             if is_yt and retryable:
                 print(f"[재시도] client={clients or 'default'} 실패 ({msg[:60]}) → 다음 클라이언트 시도")
