@@ -280,9 +280,9 @@ def make_progress_bar(pos: int, total: Optional[int], length: int = 12) -> str:
 
 WARM_VOCAL_CUT_FILTER = (
     "asplit=3[lo][mid][hi];"
-    "[lo]lowpass=f=220:p=2[l];"
-    "[hi]highpass=f=4500:p=2[h];"
-    "[mid]highpass=f=220:p=2,lowpass=f=4500:p=2,pan=stereo|c0=0.60*c0-0.45*c1|c1=0.60*c1-0.45*c0[m];"
+    "[lo]lowpass=f=200:p=2[l];"
+    "[hi]highpass=f=7000:p=2[h];"
+    "[mid]highpass=f=200:p=2,lowpass=f=7000:p=2,pan=stereo|c0=0.55*c0-0.52*c1|c1=0.55*c1-0.52*c0[m];"
     "[l][m][h]amix=inputs=3:normalize=0"
 )
 
