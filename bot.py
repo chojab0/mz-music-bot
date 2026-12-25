@@ -437,9 +437,12 @@ def _pick_gemini_models(api_key: str) -> list[str]:
             name = (item.get("name") or "").replace("models/", "")
             if not name:
                 continue
-            if "flash" in name.lower():
+            low = name.lower()
+            if any(bad in low for bad in ("tts", "image", "audio", "embed", "live", "native", "robotics", "computer-use", "whisper", "veo", "imagen", "gemma")):
+                continue
+            if "flash" in low:
                 flash_found.append(name)
-            elif "gemini" in name.lower():
+            elif "gemini" in low:
                 other_found.append(name)
         for name in flash_found + other_found:
             if name not in candidates:
@@ -497,7 +500,7 @@ def translate_lyrics_gemini_sync(track: Track, lines: list[str]) -> Optional[lis
             return None
         except urllib.error.HTTPError as exc:
             last_err = f"{model}: HTTP {exc.code}"
-            if exc.code == 404:
+            if exc.code in (400, 404):
                 continue
             print(f"[Gemini 번역 오류] {last_err}")
             return None
