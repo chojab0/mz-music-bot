@@ -332,12 +332,11 @@ def fetch_lyrics_sync(track: Track) -> tuple[Optional[list[tuple[float, str]]], 
         if len(parts) == 2:
             queries.append(f"{parts[1]} {parts[0]}")
 
-    # Korean songs: prefer NetEase first (lrclib has truncated/broken entries like Jannabi 1:48 cutoff)
-    if _has_hangul(clean_title) or _has_hangul(artist):
-        ne_synced, ne_plain = _fetch_netease_lyrics(queries, track.duration)
-        if ne_synced and not _is_truncated_lrc(ne_synced, track.duration):
-            track.lyrics_source = "NetEase"
-            return ne_synced, ne_plain
+    # NetEase first for every song (fast and reliable; lrclib can time out or hold truncated entries like Jannabi 1:48 cutoff)
+    ne_synced, ne_plain = _fetch_netease_lyrics(queries, track.duration)
+    if ne_synced and not _is_truncated_lrc(ne_synced, track.duration):
+        track.lyrics_source = "NetEase"
+        return ne_synced, ne_plain
 
     best: Optional[dict] = None
     best_score = -1
