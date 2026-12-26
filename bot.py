@@ -912,29 +912,24 @@ def make_progress_bar(pos: int, total: Optional[int], length: int = 12) -> str:
 
 
 WARM_VOCAL_CUT_FILTER = (
-    "asplit=3[lo][mid][hi];"
-    "[lo]lowpass=f=130:p=2[l];"
-    "[hi]highpass=f=8000:p=2[h];"
-    "[mid]highpass=f=130:p=2,lowpass=f=8000:p=2,pan=stereo|c0=0.52*c0-0.51*c1|c1=0.52*c1-0.51*c0[m];"
-    "[l][m][h]amix=inputs=3:normalize=0"
+    "pan=stereo|c0=0.75*c0-0.75*c1|c1=0.75*c0-0.75*c1"
 )
 
 SING_PROFILES = {
     "eq_soft": (
         "asplit=3[lo][mid][hi];"
-        "[lo]lowpass=f=220:p=2[l];"
-        "[hi]highpass=f=5000:p=2[h];"
-        "[mid]highpass=f=220:p=2,lowpass=f=5000:p=2,pan=stereo|c0=0.60*c0-0.45*c1|c1=0.60*c1-0.45*c0[m];"
+        "[lo]lowpass=f=130:p=2[l];"
+        "[hi]highpass=f=8000:p=2[h];"
+        "[mid]highpass=f=130:p=2,lowpass=f=8000:p=2,pan=stereo|c0=0.52*c0-0.51*c1|c1=0.52*c1-0.51*c0[m];"
         "[l][m][h]amix=inputs=3:normalize=0"
     ),
-    "eq_mid": WARM_VOCAL_CUT_FILTER,
-    "eq_strong": (
-        "asplit=3[lo][mid][hi];"
-        "[lo]lowpass=f=95:p=2[l];"
-        "[hi]highpass=f=10000:p=2[h];"
-        "[mid]highpass=f=95:p=2,lowpass=f=10000:p=2,pan=stereo|c0=0.65*c0-0.65*c1|c1=0.65*c1-0.65*c0[m];"
-        "[l][m][h]amix=inputs=3:normalize=0"
+    "eq_mid": (
+        "asplit=2[lo][hi];"
+        "[lo]lowpass=f=70:p=2,volume=0.45[l];"
+        "[hi]highpass=f=70:p=2,pan=stereo|c0=0.8*c0-0.8*c1|c1=0.8*c0-0.8*c1[h];"
+        "[l][h]amix=inputs=2:normalize=0"
     ),
+    "eq_strong": WARM_VOCAL_CUT_FILTER,
 }
 
 SING_PROFILE_LABELS = {
@@ -1489,7 +1484,7 @@ class GuildPlayer:
         self.volume_pct: int = 50
         self.loop_mode: str = "off"  # off | one | all
         self.sing_mode: bool = False
-        self.sing_profile: str = "eq_mid"  # eq_soft | eq_mid | eq_strong | mr
+        self.sing_profile: str = "eq_strong"  # eq_soft | eq_mid | eq_strong | mr
         self.audio_filter: str = "off"  # off | bass | nightcore | slowreverb
         self.autoplay: bool = False
         self.last_played_track: Optional[Track] = None
@@ -2701,9 +2696,9 @@ async def volume_cmd(interaction: discord.Interaction, 크기: app_commands.Rang
 @app_commands.choices(
     모드=[
         app_commands.Choice(name="끄기 (원곡)", value="off"),
-        app_commands.Choice(name="약한 EQ (부드럽게)", value="eq_soft"),
-        app_commands.Choice(name="보통 EQ (균형·기본)", value="eq_mid"),
-        app_commands.Choice(name="강한 EQ (보컬 최대 컷)", value="eq_strong"),
+        app_commands.Choice(name="약한 EQ (기존 균형)", value="eq_soft"),
+        app_commands.Choice(name="보통 EQ (저음 살짝+보컬 컷)", value="eq_mid"),
+        app_commands.Choice(name="강한 EQ (보컬 전대역 최대 컷·기본)", value="eq_strong"),
         app_commands.Choice(name="MR 우선 (진짜 반주 → 없으면 EQ)", value="mr"),
     ]
 )
