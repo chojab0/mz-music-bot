@@ -2078,6 +2078,15 @@ class MusicBot(commands.Bot):
                 gid = int(info.get("guild_id", 0))
                 done_emoji = get_reaction_emoji(gid, "restart_done") or "✅"
                 await msg.edit(content=f"{done_emoji} **업데이트 및 재시작 완료!**")
+
+                async def _auto_del_restart_msg(target):
+                    try:
+                        await asyncio.sleep(5)
+                        await target.delete()
+                    except Exception:
+                        pass
+
+                asyncio.create_task(_auto_del_restart_msg(msg))
             except Exception as exc:
                 print(f"[재시작 완료 표시 오류] {exc}")
                 try:
