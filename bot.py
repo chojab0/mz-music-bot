@@ -612,7 +612,7 @@ def build_lyrics_embed(track: Track, pos: float) -> discord.Embed:
             body = "\n".join(snippet)
             if len(body) > 3900:
                 body = body[:3890] + "\n…"
-        footer = f"{track.lyrics_source or 'lrclib.net'} · 싱크 가사" + (" · Gemini 번역" if has_ko else "")
+        footer = f"{track.lyrics_source or 'lrclib.net'} · 싱크 가사" + (" · 한국어 번역" if has_ko else "")
     elif track.lyrics_plain:
         body = track.lyrics_plain
         if len(body) > 3900:
@@ -3168,8 +3168,8 @@ async def quiz_stop_cmd(interaction: discord.Interaction):
     await interaction.response.send_message("🛑 퀴즈를 종료하고 점수판을 정리할게!", ephemeral=True)
 
 
-@bot.tree.command(name="번역키", description="(봇 주인 전용) 감성 가사 번역용 무료 Gemini API 키를 비공개로 등록해요")
-@app_commands.describe(키="Google AI Studio에서 발급한 무료 Gemini API 키")
+@bot.tree.command(name="번역키", description="(봇 주인 전용) 감성 가사 번역용 API 키를 비공개로 등록해요")
+@app_commands.describe(키="발급받은 API 키")
 async def gemini_key_cmd(interaction: discord.Interaction, 키: str):
     try:
         app_info = await bot.application_info()
@@ -3199,7 +3199,7 @@ async def gemini_key_cmd(interaction: discord.Interaction, 키: str):
         lines.append(f"GEMINI_API_KEY={val}")
         with open(env_path, "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
-        await interaction.response.send_message("✨ Gemini 가사 번역 키 저장 완료! (이제 외국어 곡 틀면 자동으로 감성 한국어 번역 떠!)", ephemeral=True)
+        await interaction.response.send_message("✨ 가사 번역 키 저장 완료! (이제 외국어 곡 틀면 자동으로 감성 한국어 번역 떠!)", ephemeral=True)
     except Exception as exc:
         await interaction.response.send_message(f"메모리엔 적용됐지만 `.env` 저장 실패: `{exc}`", ephemeral=True)
 
@@ -3310,12 +3310,12 @@ async def emoji_cmd(
 SLEEP_TIMER_TASKS: dict[int, asyncio.Task] = {}
 
 
-@bot.tree.command(name="추천", description="분위기나 상황을 적으면 Gemini가 5곡을 선곡해 대기열에 바로 넣어줘요")
+@bot.tree.command(name="추천", description="분위기나 상황을 적으면 5곡을 선곡해 대기열에 바로 넣어줘요")
 @app_commands.describe(분위기="예: 비 오는 새벽 감성, 텐션 터지는 게임 브금")
 async def recommend_cmd(interaction: discord.Interaction, 분위기: str):
     import json
     if not os.getenv("GEMINI_API_KEY", "").strip():
-        await interaction.response.send_message("먼저 `/번역키`로 무료 Gemini API 키를 등록해 줘!", ephemeral=True)
+        await interaction.response.send_message("먼저 `/번역키`로 API 키를 등록해 줘!", ephemeral=True)
         return
     await interaction.response.defer()
     vc = await ensure_voice_user(interaction)
@@ -3330,7 +3330,7 @@ async def recommend_cmd(interaction: discord.Interaction, 분위기: str):
     )
     raw = await asyncio.to_thread(_call_gemini_text, prompt, True, 0.7)
     if not raw:
-        await interaction.followup.send("지금 Gemini 응답이 지연돼서 추천을 못 받아 왔어! 잠깐 뒤에 다시 해 줘 😅")
+        await interaction.followup.send("지금 응답이 지연돼서 추천을 못 받아 왔어! 잠깐 뒤에 다시 해 줘 😅")
         return
     try:
         cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.S).strip()
@@ -3384,7 +3384,7 @@ async def recommend_cmd(interaction: discord.Interaction, 분위기: str):
 @bot.tree.command(name="해설", description="지금 재생 중인 곡의 숨은 의미와 비하인드를 3줄로 알려줘요")
 async def explain_cmd(interaction: discord.Interaction):
     if not os.getenv("GEMINI_API_KEY", "").strip():
-        await interaction.response.send_message("먼저 `/번역키`로 무료 Gemini API 키를 등록해 줘!", ephemeral=True)
+        await interaction.response.send_message("먼저 `/번역키`로 API 키를 등록해 줘!", ephemeral=True)
         return
     player = bot.get_player(interaction.guild_id)
     if not player.current:
@@ -3399,7 +3399,7 @@ async def explain_cmd(interaction: discord.Interaction):
     )
     text = await asyncio.to_thread(_call_gemini_text, prompt, False, 0.5)
     if not text:
-        await interaction.followup.send("지금 Gemini가 바빠서 해설을 못 가져왔어! 잠깐 뒤에 다시 해 줘 😅")
+        await interaction.followup.send("지금 응답이 지연돼서 해설을 못 가져왔어! 잠깐 뒤에 다시 해 줘 😅")
         return
     embed = discord.Embed(
         title=f"🎙 {truncate(track.title, 70)}",
@@ -3409,7 +3409,7 @@ async def explain_cmd(interaction: discord.Interaction):
     )
     if track.thumbnail:
         embed.set_thumbnail(url=track.thumbnail)
-    embed.set_footer(text="Gemini 곡 해설")
+    embed.set_footer(text="곡 해설")
     await interaction.followup.send(embed=embed)
 
 
