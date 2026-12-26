@@ -2003,6 +2003,19 @@ class GuildPlayer:
             except Exception:
                 pass
 
+    async def set_voice_status(self, text: str = ""):
+        try:
+            guild = self.bot.get_guild(self.guild_id)
+            if not guild:
+                return
+            vc = guild.voice_client
+            ch = vc.channel if vc and vc.channel else None
+            if not ch:
+                return
+            await ch.edit(status=(text[:500] if text else None))
+        except Exception as exc:
+            print(f"[보이스 상태 오류] {exc}")
+
     async def stop_and_clear(self):
         self.play_gen += 1
         self.cancel_preload()
@@ -2019,6 +2032,7 @@ class GuildPlayer:
         if vc and (vc.is_playing() or vc.is_paused()):
             vc.stop()
         await self.delete_now_playing_message(reason="stop_and_clear", force=True)
+        await self.set_voice_status("")
 
     async def play_next(self):
         async with self.lock:
@@ -2031,6 +2045,7 @@ class GuildPlayer:
                     t = self.queue.popleft()
                     safe_remove(t.local_path)
                 await self.delete_now_playing_message()
+                await self.set_voice_status("")
                 return
 
             if not self.queue:
@@ -2040,6 +2055,7 @@ class GuildPlayer:
                     self.current = None
                     self.stop_progress_loop()
                     await self.delete_now_playing_message()
+                    await self.set_voice_status("")
                     return
 
             track = self.queue.popleft()
@@ -2098,6 +2114,7 @@ class GuildPlayer:
                 return
 
             print(f"[재생 시작] {track.title}")
+            await self.set_voice_status(f"🎵 {track.title}")
             try:
                 record_track_play(self.guild_id, track)
             except Exception as exc:
