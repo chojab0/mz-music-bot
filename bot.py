@@ -1367,6 +1367,8 @@ class PlayerControlsView(discord.ui.View):
         if not await self._check_same_voice(interaction):
             return
         self.player.autoplay = not self.player.autoplay
+        if self.player.autoplay:
+            self.player.trigger_preload()
         self._sync_labels()
         await interaction.response.edit_message(embed=self.player.make_now_playing_embed(), view=self)
 
@@ -1412,7 +1414,9 @@ class GuildPlayer:
         self.audio_filter: str = "off"  # off | bass | nightcore | slowreverb
         self.autoplay: bool = False
         self.last_played_track: Optional[Track] = None
-        self.recent_urls: deque[str] = deque(maxlen=20)
+        self.recent_urls: deque[str] = deque(maxlen=25)
+        self.recent_titles: deque[str] = deque(maxlen=25)
+        self.preload_task: Optional[asyncio.Task] = None
         self.progress_task: Optional[asyncio.Task] = None
         self.skip_once: bool = False
         self.play_gen: int = 0
@@ -1597,38 +1601,154 @@ class GuildPlayer:
         except asyncio.CancelledError:
             pass
 
+    def _norm_title_key(self, title: str) -> str:
+        s = re.sub(r"[\[\(（［][^\]\)）］]*[\]\)）］]", " ", title or "")
+        s = re.sub(r"\b(official|music|video|mv|m/v|audio|lyrics?|가사|live|라이브|hd|4k|ver|version|remix|cover|커버|slowed|reverb|1시간|full)\b", " ", s, flags=re.I)
+        s = re.sub(r"[^0-9a-z가-힣]+", "", s.lower())
+        return s
+
+    def _is_recent_song(self, title: str, url: str) -> bool:
+        if url in self.recent_urls:
+            return True
+        key = self._norm_title_key(title)
+        if not key or len(key) < 2:
+            return False
+        for old in self.recent_titles:
+            if not old:
+                continue
+            if key == old or (len(key) >= 4 and len(old) >= 4 and (key in old or old in key)):
+                return True
+        return False
+
+    def cancel_preload(self):
+        if self.preload_task and not self.preload_task.done():
+            self.preload_task.cancel()
+        self.preload_task = None
+
+    def trigger_preload(self):
+        if not self.current:
+            return
+        if self.preload_task and not self.preload_task.done():
+            return
+        self.preload_task = asyncio.create_task(self._preload_next_bg(self.play_gen))
+
+    async def _preload_next_bg(self, gen: int):
+        try:
+            # 잠깐 기다려 현재 곡 가사/카드 전송이 먼저 끝나게 함
+            await asyncio.sleep(1.5)
+            if gen != self.play_gen:
+                return
+            vc = self.get_vc()
+            if not vc or not vc.is_connected():
+                return
+            if not self.queue and self.autoplay:
+                await self._queue_autoplay_track()
+            if gen != self.play_gen or not self.queue:
+                return
+            nxt = self.queue[0]
+            if nxt.local_path and os.path.exists(nxt.local_path):
+                return
+            print(f"[프리로드 시작] {nxt.title}")
+            updated = await asyncio.to_thread(ensure_track_downloaded_sync, nxt, True)
+            if gen == self.play_gen and self.queue and self.queue[0].webpage_url == nxt.webpage_url:
+                self.queue[0] = updated
+                print(f"[프리로드 완료] {updated.title}")
+            elif updated.local_path and updated is not self.current:
+                # 대기열이 바뀌었거나 정지된 경우 임시 파일 정리
+                if not any(t.local_path == updated.local_path for t in self.queue):
+                    safe_remove(updated.local_path)
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            print(f"[프리로드 생략] {clean_error(exc)}")
+
     async def _queue_autoplay_track(self) -> bool:
-        seed = self.last_played_track
+        import json
+        seed = self.last_played_track or self.current
         if not seed:
             return False
         artist_hint = seed.uploader.replace("- Topic", "").strip()
-        clean_title = re.sub(r"[\[\(（［][^\]\)）］]*(가사|lyrics?|m/v|mv|official|audio|live|라이브|1시간)[^\]\)）］]*[\]\)）］]", "", seed.title, flags=re.I)
         default_source = "soundcloud" if (os.getenv("RENDER") or os.getenv("PORT")) else "youtube"
-        query = f"{artist_hint} {clean_title}".strip() if default_source == "soundcloud" else (f"{artist_hint} {clean_title} 노래 추천" if artist_hint else f"{clean_title} 비슷한 노래")
-        try:
-            candidates = await asyncio.to_thread(search_tracks_sync, query.strip(), 8, default_source)
-        except Exception as exc:
-            print(f"[자동재생 검색 실패] {clean_error(exc)}")
-            return False
 
-        for c in candidates:
-            if c.webpage_url in self.recent_urls:
-                continue
-            if c.duration and (c.duration < 60 or c.duration > 600):
-                continue
-            self.queue.append(
-                Track(
-                    title=c.title,
-                    webpage_url=c.webpage_url,
-                    duration=c.duration,
-                    thumbnail=c.thumbnail,
-                    requester="자동재생",
-                    uploader=c.uploader,
-                    source_name="YouTube",
-                )
+        # 1) Gemini 키가 있으면 최근 들은 곡 제외하고 분위기 맞는 '진짜 다른 노래' 3곡 추천!
+        if os.getenv("GEMINI_API_KEY", "").strip():
+            recent_list = list(self.recent_urls)
+            avoid_hint = f"(현재 곡: {seed.title})"
+            prompt = (
+                f"방금 들은 노래는 '{seed.title}' (업로더/아티스트: {artist_hint or '알 수 없음'})야.\n"
+                f"이 곡과 분위기가 자연스럽게 이어지는 **완전히 다른 실존 인기곡** 4곡을 추천해 줘. {avoid_hint}\n"
+                "- 같은 곡의 라이브/가사/리믹스/커버 버전 절대 금지!\n"
+                "- 반드시 '가수 - 곡명' 형식 문자열 JSON 배열([\"...\", ...])만 출력해. 설명/마크다운 금지."
             )
-            print(f"[자동재생] 다음 곡 선택: {c.title}")
-            return True
+            raw = await asyncio.to_thread(_call_gemini_text, prompt, True, 0.85)
+            if raw:
+                try:
+                    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.S).strip()
+                    songs = json.loads(cleaned)
+                    if isinstance(songs, list):
+                        for song in songs[:4]:
+                            song_q = str(song).strip()
+                            if not song_q or self._is_recent_song(song_q, ""):
+                                continue
+                            cands = await asyncio.to_thread(search_tracks_sync, song_q, 4, default_source)
+                            for c in cands:
+                                if self._is_recent_song(c.title, c.webpage_url):
+                                    continue
+                                if c.duration and (c.duration < 60 or c.duration > 600):
+                                    continue
+                                if any(t.webpage_url == c.webpage_url for t in self.queue):
+                                    continue
+                                self.queue.append(
+                                    Track(
+                                        title=c.title,
+                                        webpage_url=c.webpage_url,
+                                        duration=c.duration,
+                                        thumbnail=c.thumbnail,
+                                        requester="자동재생",
+                                        uploader=c.uploader,
+                                        source_name="SoundCloud" if default_source == "soundcloud" else "YouTube",
+                                    )
+                                )
+                                print(f"[자동재생·Gemini] 다음 곡 선택: {c.title}")
+                                return True
+                except Exception as exc:
+                    print(f"[자동재생 Gemini 파싱 실패 → 기본 검색 전환] {exc}")
+
+        # 2) 폴백: 곡 제목이 아니라 아티스트/플레이리스트 중심으로 검색해 같은 곡 반복 방지!
+        queries = []
+        if artist_hint and len(artist_hint) >= 2:
+            queries.append(f"{artist_hint} 인기곡")
+            queries.append(f"{artist_hint} 대표곡")
+        else:
+            queries.append("한국 인기 인디 밴드 노래")
+
+        for query in queries:
+            try:
+                candidates = await asyncio.to_thread(search_tracks_sync, query.strip(), 10, default_source)
+            except Exception as exc:
+                print(f"[자동재생 검색 실패] {clean_error(exc)}")
+                continue
+
+            for c in candidates:
+                if self._is_recent_song(c.title, c.webpage_url):
+                    continue
+                if c.duration and (c.duration < 60 or c.duration > 600):
+                    continue
+                if any(t.webpage_url == c.webpage_url for t in self.queue):
+                    continue
+                self.queue.append(
+                    Track(
+                        title=c.title,
+                        webpage_url=c.webpage_url,
+                        duration=c.duration,
+                        thumbnail=c.thumbnail,
+                        requester="자동재생",
+                        uploader=c.uploader,
+                        source_name="SoundCloud" if default_source == "soundcloud" else "YouTube",
+                    )
+                )
+                print(f"[자동재생] 다음 곡 선택: {c.title}")
+                return True
         return False
 
     async def prepare_mr_for_track(self, track: Track, notify_cb=None) -> str:
@@ -1803,6 +1923,7 @@ class GuildPlayer:
 
     async def stop_and_clear(self):
         self.play_gen += 1
+        self.cancel_preload()
         self.stop_progress_loop()
         self.loop_mode = "off"
         while self.queue:
@@ -1842,6 +1963,10 @@ class GuildPlayer:
             track = self.queue.popleft()
             self.last_played_track = track
             self.recent_urls.append(track.webpage_url)
+            tkey = self._norm_title_key(track.title)
+            if tkey:
+                self.recent_titles.append(tkey)
+            self.cancel_preload()
             try:
                 track = await asyncio.to_thread(ensure_track_downloaded_sync, track, True)
             except DRMBlockedError as exc:
@@ -1912,6 +2037,7 @@ class GuildPlayer:
                             pass
                     self.start_progress_loop()
                     asyncio.create_task(self._fetch_lyrics_bg(track, my_gen))
+                    self.trigger_preload()
                     await safe_add_reaction(new_msg, self.guild_id, "success")
                 except Exception as exc:
                     print(f"[카드 전송 실패] {exc}")
@@ -2543,6 +2669,8 @@ async def filter_cmd(interaction: discord.Interaction, 효과: app_commands.Choi
 async def autoplay_cmd(interaction: discord.Interaction):
     player = bot.get_player(interaction.guild_id)
     player.autoplay = not player.autoplay
+    if player.autoplay:
+        player.trigger_preload()
     state_txt = "ON (대기열 끝나면 비슷한 곡 이어 틀기!)" if player.autoplay else "OFF"
     if player.now_playing_message:
         try:
