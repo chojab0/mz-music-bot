@@ -2228,6 +2228,15 @@ class MusicBot(commands.Bot):
         finally:
             self.leave_tasks.pop(guild.id, None)
 
+    def _find_other_apple_music_bot(self, channel):
+        for m in channel.members:
+            if m.id == self.user.id or not m.bot:
+                continue
+            names = [m.name or "", m.display_name or ""]
+            if any("apple music" in n.lower() for n in names):
+                return m
+        return None
+
     async def on_voice_state_update(
         self,
         member: discord.Member,
@@ -2235,6 +2244,30 @@ class MusicBot(commands.Bot):
         after: discord.VoiceState,
     ):
         guild = member.guild
+        # 내가 음성 채널에 들어갔을 때 다른 Apple Music 봇이 이미 있으면 알리고 자동 퇴장
+        if member.id == self.user.id and after.channel is not None and before.channel != after.channel:
+            await asyncio.sleep(0.5)
+            vc_now = guild.voice_client
+            cur_channel = vc_now.channel if (vc_now and vc_now.channel) else after.channel
+            other = self._find_other_apple_music_bot(cur_channel)
+            if other:
+                print(f"[중복 봇 감지] {guild.name} — 이미 {other.display_name} 있음, 자동 퇴장")
+                player = self.get_player(guild.id)
+                try:
+                    ch = self.get_channel(player.text_channel_id) if player.text_channel_id else None
+                    if ch:
+                        msg = await ch.send(f"이미 `{other.display_name}` 봇이 음성 채널에 있어서 자동으로 나갈게!")
+                        try:
+                            await msg.delete(delay=5)
+                        except Exception:
+                            pass
+                except Exception as exc:
+                    print(f"[중복 봇 알림 실패] {exc}")
+                await asyncio.sleep(1.2)
+                await player.stop_and_clear()
+                if vc_now and vc_now.is_connected():
+                    await vc_now.disconnect()
+                return
         # 봇 자체가 연결 끊기거나 추방됐을 때 재생 중 카드 삭제 + 정리
         if member.id == self.user.id and before.channel is not None and after.channel is None:
             task = self.leave_tasks.pop(guild.id, None)
@@ -2271,6 +2304,10 @@ async def ensure_voice_user(interaction: discord.Interaction) -> Optional[discor
         await interaction.followup.send("먼저 음성 채널에 들어가 있어 줘!", ephemeral=True)
         return None
     target_channel = interaction.user.voice.channel
+    other = bot._find_other_apple_music_bot(target_channel)
+    if other and not (interaction.guild.voice_client and interaction.guild.voice_client.is_connected() and interaction.guild.voice_client.channel.id == target_channel.id):
+        await interaction.followup.send(f"이미 `{other.display_name}` 봇이 그 채널에 있어서 안 들어갈게!", ephemeral=True)
+        return None
     vc = interaction.guild.voice_client
     if vc and vc.is_connected():
         if vc.channel.id != target_channel.id:
