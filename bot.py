@@ -1080,15 +1080,8 @@ def _download_single_url_sync(url: str, requester: str) -> Track:
     is_cloud = bool(os.getenv("RENDER") or os.getenv("PORT"))
     is_yt_url = "youtube.com" in url.lower() or "youtu.be" in url.lower()
     use_direct_stream = is_cloud and not is_yt_url
-    client_attempts = [
-        None,
-        ["mweb"],
-        ["web_safari"],
-        ["ios"],
-        ["android"],
-        ["android_vr"],
-        ["tv"],
-    ]
+    # 기본 클라이언트 1회만 시도하고, 실패 시 여러 클라이언트 돌리지 않고 즉시 대체 곡 폴백!
+    client_attempts = [None]
     for clients in client_attempts:
         opts = dict(YTDLP_BASE_OPTIONS)
         opts["outtmpl"] = os.path.join(CACHE_DIR, f"{uuid.uuid4().hex}.%(ext)s")
