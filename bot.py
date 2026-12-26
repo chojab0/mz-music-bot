@@ -139,6 +139,8 @@ class Track:
     lyrics_fetched: bool = False
     lyrics_source: str = ""
     lyrics_ko: Optional[list[str]] = None
+    lyrics_offset: float = 0.0  # 양수 = 가사를 늦게(뒤로), 음수 = 앞으로
+
 
 
 LRC_LINE_RE = re.compile(r"\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\](.*)")
@@ -162,9 +164,19 @@ def parse_lrc(lrc_text: str) -> list[tuple[float, str]]:
     return lines
 
 
+def _lyric_pos(track: Optional[Track], pos: float) -> float:
+    """싱크 오프셋을 반영한 가사 기준 위치(초)."""
+    try:
+        off = float(getattr(track, "lyrics_offset", 0.0) or 0.0)
+    except Exception:
+        off = 0.0
+    return float(pos) - off
+
+
 def get_current_lyric_line(track: Optional[Track], pos: float) -> Optional[str]:
     if not track or not track.lyrics_synced:
         return None
+    pos = _lyric_pos(track, pos)
     cur: Optional[str] = None
     for ts, text in track.lyrics_synced:
         if ts <= pos + 0.8:
@@ -177,6 +189,7 @@ def get_current_lyric_line(track: Optional[Track], pos: float) -> Optional[str]:
 def get_next_lyric_line(track: Optional[Track], pos: float) -> Optional[str]:
     if not track or not track.lyrics_synced:
         return None
+    pos = _lyric_pos(track, pos)
     for ts, text in track.lyrics_synced:
         if ts > pos + 0.8:
             return text
@@ -186,7 +199,7 @@ def get_next_lyric_line(track: Optional[Track], pos: float) -> Optional[str]:
 def get_next_lyric_wait(track: Optional[Track], pos: float, fallback: float = 5.0) -> float:
     if not track or not track.lyrics_synced:
         return fallback
-    target_pos = pos + 0.8
+    target_pos = _lyric_pos(track, pos) + 0.8
     for ts, _text in track.lyrics_synced:
         if ts > target_pos + 0.05:
             return max(0.85, min(fallback, ts - target_pos))
@@ -242,6 +255,11 @@ def _fetch_netease_lyrics(queries: list[str], target_duration: Optional[int]) ->
             sid = s.get("id")
             if not sid:
                 continue
+            if target_duration:
+                s_dur = float(s.get("dt") or 0) / 1000.0
+                # 길이가 15초 넘게 다르면 딴 버전(라이브·확장판) → 가사 싱크가 어긏난다
+                if s_dur and abs(s_dur - float(target_duration)) > 15:
+                    continue
             try:
                 lreq = urllib.request.Request(
                     f"https://music.163.com/api/song/lyric?id={sid}&lv=1&kv=1&tv=-1",
@@ -266,11 +284,39 @@ def _has_hangul(text: str) -> bool:
 def _is_truncated_lrc(synced: Optional[list[tuple[float, str]]], target_duration: Optional[int]) -> bool:
     if not synced:
         return True
-    if target_duration and target_duration >= 150:
+    if target_duration:
         last_ts = synced[-1][0]
-        if last_ts < target_duration * 0.58:
+        if target_duration >= 150 and last_ts < target_duration * 0.58:
+            return True
+        # 재생목록 라이브/확장판처럼 곡보다 훨씬 긴 가사 = 다른 버전
+        if target_duration >= 60 and last_ts > target_duration + 25:
             return True
     return False
+
+
+def _song_tokens(text: str) -> list[str]:
+    raw = re.sub(r"[\-\[\]|/\.,!?'\"~·]+", " ", (text or "").lower())
+    return [w for w in raw.split() if len(w) >= 2]
+
+
+def _lyrics_relevance(clean_title: str, item: dict) -> float:
+    """lrclib 결과가 재생 중 영상의 곡과 같은 곡인지 (다른 곡 가사/커버 필터)."""
+    blob = _norm_title_key(f"{item.get('trackName') or ''} {item.get('artistName') or ''}")
+    key = _norm_title_key(clean_title)
+    if not key or not blob:
+        return 0.0
+    if key in blob or blob in key:
+        return 6.0
+    toks = _song_tokens(clean_title)
+    if not toks:
+        return 0.0
+    hit = sum(1 for w in toks if _norm_title_key(w) and _norm_title_key(w) in blob)
+    ratio = hit / len(toks)
+    if ratio >= 0.5:
+        return 6.0
+    if hit == 0:
+        return -8.0
+    return 0.0
 
 
 def fetch_lyrics_sync(track: Track) -> tuple[Optional[list[tuple[float, str]]], Optional[str]]:
@@ -316,12 +362,18 @@ def fetch_lyrics_sync(track: Track) -> tuple[Optional[list[tuple[float, str]]], 
             dur = item.get("duration")
             if track.duration and dur:
                 diff = abs(float(dur) - float(track.duration))
+                # 재생목록 영상은 길이가 제각각이라, 길이 대조가 가사 싱크를 좌우한다
+                if diff > 30:
+                    continue
                 if diff <= 3:
-                    score += 8
-                elif diff <= 8:
-                    score += 5
-                elif diff > 30:
-                    score -= 4
+                    score += 12
+                elif diff <= 7:
+                    score += 6
+                elif diff <= 15:
+                    score += 0
+                else:
+                    score -= 8
+            score += _lyrics_relevance(clean_title, item)
             if score > best_score:
                 best_score = score
                 best = item
@@ -367,7 +419,7 @@ async def _run_live_lyrics(
             break
         if vc.is_paused():
             continue
-        pos = player.get_position()
+        pos = _lyric_pos(track, player.get_position())
         cur_idx = -1
         for i, (ts, _text) in enumerate(track.lyrics_synced):
             if ts <= pos + 0.8:
@@ -400,6 +452,7 @@ def _is_foreign_lyrics(synced: list[tuple[float, str]]) -> bool:
 def get_current_lyric_ko(track: Optional[Track], pos: float) -> Optional[str]:
     if not track or not track.lyrics_synced or not track.lyrics_ko:
         return None
+    pos = _lyric_pos(track, pos)
     idx = -1
     for i, (ts, _text) in enumerate(track.lyrics_synced):
         if ts <= pos + 0.8:
@@ -530,6 +583,7 @@ def translate_lyrics_gemini_sync(track: Track, lines: list[str]) -> Optional[lis
 
 
 def build_lyrics_embed(track: Track, pos: float) -> discord.Embed:
+    pos = _lyric_pos(track, pos)
     title = truncate(track.title, 80)
     if track.lyrics_synced:
         cur_idx = -1
@@ -2825,6 +2879,38 @@ async def queue_cmd(interaction: discord.Interaction):
         await interaction.response.send_message("대기열이 비어 있어!", ephemeral=True)
         return
     await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="가사오프셋", description="가사 싱크가 밀릴 때 앞/뒤로 조절해요 (양수 = 가사가 늦게)")
+@app_commands.describe(초="조절할 초 (예: 1.5 → 가사 1.5초 늦게, -1.5 → 앞으로, 0 → 초기화)")
+async def lyrics_offset_cmd(interaction: discord.Interaction, 초: float):
+    player = bot.get_player(interaction.guild_id)
+    track = player.current
+    if not track:
+        await interaction.response.send_message("지금 재생 중인 곡이 없어!", ephemeral=True)
+        return
+    if not track.lyrics_fetched:
+        await interaction.response.defer(ephemeral=True)
+        synced, plain = await asyncio.to_thread(fetch_lyrics_sync, track)
+        track.lyrics_synced = synced
+        track.lyrics_plain = plain
+        track.lyrics_fetched = True
+    else:
+        await interaction.response.defer(ephemeral=True)
+    초 = max(-10.0, min(10.0, float(초)))
+    track.lyrics_offset = 초
+    if player.now_playing_message:
+        try:
+            await player.now_playing_message.edit(embed=player.make_now_playing_embed())
+        except Exception:
+            pass
+    if 초 == 0:
+        msg = "가사 오프셋을 0초로 초기화했어!"
+    elif 초 > 0:
+        msg = f"가사를 **{초:+.1f}초 늦게** 보여줄게! (맞으면 `/가사오프셋` 또 치면 돼)"
+    else:
+        msg = f"가사를 **{초:+.1f}초 앞으로** 당길게!"
+    await interaction.followup.send(msg, ephemeral=True)
 
 
 @bot.tree.command(name="가사", description="지금 재생 중인 곡의 가사를 보여줘요 (싱크 지원)")
