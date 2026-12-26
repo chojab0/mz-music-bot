@@ -937,6 +937,32 @@ def build_search_embed(query: str, source_name: str, candidates: list[SearchCand
     return embed
 
 
+def _pick_audio_candidate(candidates: list):
+    """Prefer studio audio (- Topic / Official Audio) over Music Videos so synced lyrics match."""
+    if not candidates:
+        return None
+    best = None
+    best_score = -999
+    for c in candidates:
+        title_l = (c.title or "").lower()
+        up_l = (c.uploader or "").lower()
+        score = 0
+        if up_l.endswith("- topic") or " - topic" in up_l:
+            score += 12
+        if "official audio" in title_l or "(audio)" in title_l or "[audio]" in title_l:
+            score += 7
+        elif "audio" in title_l or "음원" in title_l or "가사" in title_l or "lyric" in title_l:
+            score += 3
+        if re.search(r"\b(m/v|mv|music\s*video|teaser|live|cover|remix|slowed|reverb)\b", title_l) or any(
+            k in title_l for k in ("뮤비", "뮤직비디오", "티저", "라이브", "커버", "1시간")
+        ):
+            score -= 10
+        if score > best_score:
+            best_score = score
+            best = c
+    return best
+
+
 def search_tracks_sync(query: str, limit: int = 10, source: str = "youtube") -> list[SearchCandidate]:
     opts = dict(YTDLP_BASE_OPTIONS)
     opts["extract_flat"] = "in_playlist"
@@ -1690,14 +1716,16 @@ class GuildPlayer:
                             song_q = str(song).strip()
                             if not song_q or self._is_recent_song(song_q, ""):
                                 continue
-                            cands = await asyncio.to_thread(search_tracks_sync, song_q, 4, default_source)
-                            for c in cands:
-                                if self._is_recent_song(c.title, c.webpage_url):
-                                    continue
-                                if c.duration and (c.duration < 60 or c.duration > 600):
-                                    continue
-                                if any(t.webpage_url == c.webpage_url for t in self.queue):
-                                    continue
+                            search_q = f"{song_q} audio" if default_source == "youtube" else song_q
+                            cands = await asyncio.to_thread(search_tracks_sync, search_q, 6, default_source)
+                            valid_cands = [
+                                c for c in cands
+                                if not self._is_recent_song(c.title, c.webpage_url)
+                                and not (c.duration and (c.duration < 60 or c.duration > 600))
+                                and not any(t.webpage_url == c.webpage_url for t in self.queue)
+                            ]
+                            c = _pick_audio_candidate(valid_cands)
+                            if c:
                                 self.queue.append(
                                     Track(
                                         title=c.title,
@@ -1709,7 +1737,7 @@ class GuildPlayer:
                                         source_name="SoundCloud" if default_source == "soundcloud" else "YouTube",
                                     )
                                 )
-                                print(f"[자동재생·Gemini] 다음 곡 선택: {c.title}")
+                                print(f"[자동재생·Gemini] 다음 곡 선택(음원 우선): {c.title}")
                                 return True
                 except Exception as exc:
                     print(f"[자동재생 Gemini 파싱 실패 → 기본 검색 전환] {exc}")
@@ -3186,10 +3214,11 @@ async def recommend_cmd(interaction: discord.Interaction, 분위기: str):
     source = "soundcloud" if (os.getenv("RENDER") or os.getenv("PORT")) else "youtube"
     for song in songs:
         try:
-            cands = await asyncio.to_thread(search_tracks_sync, song, 2, source)
-            if not cands:
+            search_q = f"{song} audio" if source == "youtube" else song
+            cands = await asyncio.to_thread(search_tracks_sync, search_q, 6, source)
+            c = _pick_audio_candidate(cands)
+            if not c:
                 continue
-            c = cands[0]
             t = Track(
                 title=c.title,
                 webpage_url=c.webpage_url,
